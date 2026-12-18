@@ -106,7 +106,7 @@ run_cmd() {
   rc=0
   out=$(PATH="${EXTRA_PATH:+$EXTRA_PATH:}$bin:$PATH" DEV_VERSION_STAMP="${STAMP_FILE:-$tmp/stamp}" DEV_VERSION_STAMP_DIR="$tmp/layers" \
     DEV_SYSTEM_SHARE="$SCRIPT_DIR/.." DEV_VERSION_REGISTRY=https://reg.test DEV_VERSION_NPM=https://npm.test \
-    DEV_DEFAULT_PLUGINS="${PINNED_PLUGINS:-callum-flow@callum=cbundy/dev-system#v0.2.0}" "$CMD" "$@" 2>&1) || rc=$?
+    DEV_DEFAULT_PLUGINS="${PINNED_PLUGINS-callum-flow@callum=cbundy/dev-system#v0.2.0}" "$CMD" "$@" 2>&1) || rc=$?
 }
 
 expect() { # expect <description> <rc> <grep pattern...>
@@ -148,6 +148,18 @@ expect "fabriek default, fabriek runs" 0 '^dev-version: OK fabriek@callum\(user\
 reset; printf '[]' > "$FIX/plugins.json"
 PINNED_PLUGINS="fabriek@callum=cbundy/dev-system#v0.2.0" run_cmd
 expect "fabriek default, neither runs" 0 '^dev-version: UNKNOWN fabriek@callum running=none pin=0.2.0 .*\(not installed\)'
+
+# No default plugin, as in the base image: no plugin line at all, in the text and in the JSON, and
+# nothing that reads as a lookup that timed out.
+reset
+PINNED_PLUGINS="" run_cmd
+expect "no default plugin" 0 '^dev-version: OK base-image' '^dev-version: OK claude'
+! printf '%s\n' "$out" | grep -qE 'plugin|timed out' || fail "no default plugin: a plugin or timed-out line. Output:
+$out"
+PINNED_PLUGINS="" run_cmd --json
+expect "no default plugin, json" 0
+[ "$(printf '%s' "$out" | jq -r '[.components[] | select(.name == "plugin" or (.note // "" | test("timed out")))] | length')" = 0 ] \
+  || fail "no default plugin: the JSON has a plugin or timed-out component: $out"
 
 # A project-scope install whose project path is gone is not judged: no STALE line, one INFO count.
 # One at a live path below the pin still is.
