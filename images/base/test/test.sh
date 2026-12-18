@@ -33,15 +33,14 @@
 # section 2's uv check (#149) installs pytest from PyPI. Test 7 needs
 # the devcontainer CLI (`devcontainer` on PATH, or set
 # DEVCONTAINER="npx -y @devcontainers/cli"); SKIP_DEVCONTAINER=1 skips it.
-# Throwaway service images use the ECR Public mirror (#297); see
-# images/base/README.md (Building, testing and publishing) for image references
-# and pull requirements. No test needs real
+# The throwaway service images (postgres:17, nginx:alpine) come from Docker Hub; see
+# images/base/README.md (Building, testing and publishing). No test needs real
 # credentials: the logged-in path runs against a stub `claude`, and the
 # agentsview URLs point at that throwaway database or at nowhere.
 set -euo pipefail
 
 # Group -> section numbers. Every section is in exactly one group, and the workflow's test
-# matrix lists exactly these groups (both enforced by groups.test.sh, part of `npm test`).
+# matrix lists exactly these groups (both enforced by groups.test.sh, part of `sh scripts/test.sh`).
 # Sized by measured section time so the jobs finish together; the slowest, logins (11), is the
 # floor. Needs: 2 and 13 the network, 7 the devcontainer CLI, 9 a throwaway postgres.
 GROUPS_TABLE="
