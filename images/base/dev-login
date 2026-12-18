@@ -1,0 +1,590 @@
+#!/bin/bash
+#
+# dev-login: first-run logins without a shell in the container
+# (cbundy/dev-system#74).
+#
+# Runs each tool's own login in a tmux session (login-claude, login-codex,
+# login-gh) and reads the sign-in link from it, so the link can go to the
+# container log, the login page and a push notification:
+#   claude  `claude auth login --claudeai`: a sign-in URL; the code the
+#           sign-in page then shows is pasted back with `dev-login <code>`
+#   codex   `codex login --device-auth`: a URL and a one-time code (valid 15
+#           minutes); approving it is enough
+#   gh      `gh auth login --web --scopes workflow`: the same, then
+#           `gh auth setup-git`. A login whose token lacks the workflow scope
+#           (an older one, or one made by hand) is refreshed by `start` or
+#           the login page using `gh auth refresh --scopes workflow`: a link
+#           and code, which add the scope to the token gh already has
+#
+# Usage:
+#   dev-login status [--json] [--cached]
+#                               each tool's login: in, out, other (Claude is
+#                               logged in, but not with claude.ai), scope (gh
+#                               is logged in without the workflow scope),
+#                               token (gh uses GH_TOKEN / GITHUB_TOKEN) or off
+#                               (not in DEV_LOGIN_TOOLS), with the link of an
+#                               attempt in progress. --cached never asks
+#                               GitHub when gh's result is cached for the
+#                               current token, even if it has expired
+#   dev-login start [--json] [--optional]
+#                               start every missing login and print the links.
+#                               An attempt in progress is kept, not restarted,
+#                               so the link already handed out stays valid; one
+#                               that ended (expired or rejected) is replaced.
+#                               Tools in DEV_LOGIN_OPTIONAL are skipped unless
+#                               --optional is given
+#   dev-login [claude] <code>   finish the Claude login with the code its
+#                               sign-in page shows
+#   dev-login watch [--name N]  keep required logins started, leaving gh scope
+#                               refresh to a person: log each new link,
+#                               notify DEV_NOTIFY_URL, and once gh is logged
+#                               in, run the repo clone
+#                               that waited for it (dev-init --repo)
+#   dev-login serve             the login page on DEV_LOGIN_PORT
+#                               (dev-login-page.js)
+#
+# Environment:
+#   DEV_LOGIN_TOOLS      tools to log in (default claude,codex,gh)
+#   DEV_LOGIN_OPTIONAL   tools that never keep a watch, the page or its exit
+#                        alive (default codex; empty makes every tool required)
+#   DEV_LOGIN_GH_TTL     seconds gh's login result is cached (default 900);
+#                        see images/base/README.md, GitHub API budget
+#   DEV_LOGIN_WATCH_MAX  the longest wait between `watch` passes (default 900);
+#                        it starts at 15s and doubles while nothing changes
+#   DEV_LOGIN_PORT       the login page's port; unset means no page
+#   DEV_LOGIN_PAGE_EXIT  1 (default): exits once every required login is done;
+#                        0 keeps it up (status for a Coder app)
+#   DEV_LOGIN_PAGE_URL   the page's address as you reach it, for messages
+#   DEV_NOTIFY_URL       POST a notification here (an ntfy topic, or anything
+#                        that takes a POST body) when logins are needed
+set -u
+
+# DL_* are internal hand-offs between our own functions; never inherit them (#607).
+unset DL_WATCH DL_STATES DL_CACHED
+
+RUN_DIR=${DEV_LOGIN_RUN_DIR:-/tmp/dev-login}
+LOCK="$RUN_DIR/lock"
+ALL_TOOLS="claude codex gh"
+WATCH_EVERY=15
+WATCH_MAX=${DEV_LOGIN_WATCH_MAX:-900}      # the backoff cap
+GH_TTL=${DEV_LOGIN_GH_TTL:-900}            # seconds gh's login result is cached
+GH_CACHE="$RUN_DIR/gh-state"
+NOTIFY_EVERY=3600   # seconds between reminder notifications in `watch`
+LINK_WAIT=30        # seconds `start` waits for a new attempt's link
+
+# shellcheck source=gh.sh
+. "${DEV_SYSTEM_SHARE:-/usr/local/share/dev-system}/gh.sh"
+# shellcheck source=claude-auth.sh
+. "${DEV_SYSTEM_SHARE:-/usr/local/share/dev-system}/claude-auth.sh"
+# shellcheck source=exec-hint.sh
+. "${DEV_SYSTEM_SHARE:-/usr/local/share/dev-system}/exec-hint.sh"
+
+log() {
+  echo "dev-login: $*" >&2
+}
+
+usage() {
+  sed -n '/^# Usage:/,/^# Environment:/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
+  exit 2
+}
+
+# The tools in DEV_LOGIN_TOOLS, in a fixed order; unknown names are skipped
+# with a warning.
+wanted_tools() {
+  local list=" ${DEV_LOGIN_TOOLS-claude,codex,gh} " t
+  list="${list//,/ }"
+  for t in $list; do
+    case " $ALL_TOOLS " in
+      *" $t "*) ;;
+      *) log "WARNING: DEV_LOGIN_TOOLS: unknown tool \"$t\" (known: $ALL_TOOLS)" ;;
+    esac
+  done
+  for t in $ALL_TOOLS; do
+    # API-key mode: Claude uses its key file, so there is no claude.ai login to run.
+    [ "$t" = claude ] && claude_api_key_mode && continue
+    case "$list" in *" $t "*) echo "$t" ;; esac
+  done
+}
+
+wanted() {
+  wanted_tools 2>/dev/null | grep -qx "$1"
+}
+
+# The tools in DEV_LOGIN_OPTIONAL (default codex): never required, so they keep
+# neither the watch nor the page alive. Unknown names are skipped with a warning.
+optional_tools() {
+  local list=" ${DEV_LOGIN_OPTIONAL-codex} " t
+  list="${list//,/ }"
+  for t in $list; do
+    case " $ALL_TOOLS " in
+      *" $t "*) ;;
+      *) log "WARNING: DEV_LOGIN_OPTIONAL: unknown tool \"$t\" (known: $ALL_TOOLS)" ;;
+    esac
+  done
+  for t in $ALL_TOOLS; do
+    case "$list" in *" $t "*) echo "$t" ;; esac
+  done
+}
+
+optional() {
+  optional_tools 2>/dev/null | grep -qx "$1"
+}
+
+# gh's login state, with the fewest GitHub API calls possible
+# (cbundy/dev-system#375). `gh auth token` reads the local config: no token
+# means out, with no call. Otherwise the result of the one real check
+# (`gh auth status --json hosts --hostname github.com --active`) is cached
+# in GH_CACHE as "epoch fingerprint state", where the fingerprint is a hash
+# of the token (never the token), so a token change or logout invalidates it. Fresh (under GH_TTL), or any age
+# with DL_CACHED=1, is answered from the cache. A check that fails for a reason
+# other than a bad token (a rate limit, the network) keeps the previous state
+# (in when there was none) and is cached too, so it is not retried before the
+# TTL runs out.
+gh_cached_state() (
+  local tok fp epoch cfp cstate now st reply
+  install -d -m 0700 "$RUN_DIR" 2>/dev/null || return
+  exec 7>"$GH_CACHE.lock" || return
+  flock 7 || return
+  tok=$(gh auth token --hostname github.com 2>/dev/null)
+  if [ -z "$tok" ]; then
+    rm -f "$GH_CACHE"
+    echo out
+    return
+  fi
+  fp=$(printf '%s' "$tok" | sha256sum | cut -d' ' -f1)
+  now=$(date +%s)
+  epoch=0 cfp="" cstate=""
+  [ -r "$GH_CACHE" ] && read -r epoch cfp cstate <"$GH_CACHE" 2>/dev/null
+  [[ "$epoch" =~ ^[0-9]+$ ]] || epoch=0
+  case "$cstate" in in | scope | out) ;; *) cstate="" ;; esac
+  if [ "$cfp" = "$fp" ] && [ -n "$cstate" ] \
+    && { [ "${DL_CACHED:-0}" = 1 ] || [ $((now - epoch)) -lt "$GH_TTL" ]; }; then
+    echo "$cstate"
+    return
+  fi
+  reply=$(gh auth status --json hosts --hostname github.com --active 2>/dev/null)
+  st=$(gh_login_state "$reply")
+  if [ "$st" = unknown ]; then
+    if [ "$cfp" = "$fp" ] && [ -n "$cstate" ]; then st="$cstate"; else st=in; fi
+  fi
+  printf '%s %s %s\n' "$now" "$fp" "$st" >"$GH_CACHE.$$" 2>/dev/null && mv -f "$GH_CACHE.$$" "$GH_CACHE"
+  echo "$st"
+)
+
+# in, out, other (claude), scope or token (gh) or off. A gh token whose scopes
+# cannot be read counts as in: only a token known to lack `workflow` is
+# upgraded.
+tool_state() {
+  local tool="$1"
+  if ! wanted "$tool"; then
+    echo off
+    return
+  fi
+  case "$tool" in
+    claude)
+      claude auth status --json 2>/dev/null \
+        | jq -r 'if .loggedIn != true then "out" elif .authMethod == "claude.ai" then "in" else "other" end' 2>/dev/null \
+        | grep . || echo out
+      ;;
+    codex)
+      if codex login status >/dev/null 2>&1; then echo in; else echo out; fi
+      ;;
+    gh)
+      if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+        echo token
+      else
+        gh_cached_state
+      fi
+      ;;
+  esac
+}
+
+session() {
+  echo "login-$1"
+}
+
+# A state whose login `start` runs: out, or scope for gh's refresh.
+pending() {
+  case "$1" in out | scope) return 0 ;; esac
+  return 1
+}
+
+attempt_running() {
+  tmux has-session -t "$(session "$1")" 2>/dev/null
+}
+
+pane() {
+  tmux capture-pane -p -J -t "$(session "$1")" 2>/dev/null
+}
+
+# The sign-in URL and (codex, gh) one-time code of the attempt in progress,
+# read from its pane; empty until the tool has printed them.
+attempt_url() {
+  case "$1" in
+    claude) pane claude | grep -oE 'https://[^ ]*oauth/authorize[^ ]*' | tail -n 1 ;;
+    codex) pane codex | grep -oE 'https://[^ ]*/device[^ ]*' | tail -n 1 ;;
+    gh) pane gh | grep -oE 'https://[^ ]*/login/device[^ ]*' | tail -n 1 ;;
+  esac
+}
+
+attempt_code() {
+  case "$1" in
+    codex | gh) pane "$1" | grep -oE '\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b' | tail -n 1 ;;
+  esac
+}
+
+# Starts the tool's login (state out) or gh's scope refresh (state scope) in
+# its tmux session. The panes are wide so a long URL stays on one line. gh
+# gets no terminal on stdin, which makes it skip its questions and just print
+# the code and link, the same for a login and a refresh; git is wired to it
+# after a login (a refresh keeps the account git already uses). The lock
+# (fd 8) and the supervisor's (fd 9) are closed, so a tmux server started here
+# never holds them.
+start_attempt() {
+  local tool="$1" state="$2" s
+  s=$(session "$tool")
+  case "$tool" in
+    claude) tmux new-session -d -s "$s" -x 1000 -y 50 claude auth login --claudeai 8>&- 9>&- ;;
+    codex) tmux new-session -d -s "$s" -x 1000 -y 50 codex login --device-auth 8>&- 9>&- ;;
+    gh)
+      if [ "$state" = scope ]; then
+        tmux new-session -d -s "$s" -x 1000 -y 50 \
+          'gh auth refresh --hostname github.com --scopes workflow </dev/null' 8>&- 9>&-
+      else
+        tmux new-session -d -s "$s" -x 1000 -y 50 \
+          'gh auth login --hostname github.com --git-protocol https --web --scopes workflow </dev/null && gh auth setup-git' 8>&- 9>&-
+      fi
+      ;;
+  esac
+}
+
+# One line per tool that still needs a login, for logs and notifications.
+describe() {
+  local tool="$1" url="$2" code="$3" state="$4" label="$1"
+  # gh is logged in, but pushing .github/workflows/ needs the scope too.
+  [ "$state" = scope ] && label="gh (workflow scope)"
+  if [ -z "$url" ]; then
+    echo "$label: no sign-in link yet - see: $(exec_hint "tmux attach -t $(session "$tool")")"
+  elif [ "$tool" = claude ]; then
+    echo "claude: open $url and approve, then paste the code it shows into the login page or run: $(exec_hint 'dev-login <code>')"
+  else
+    echo "$label: open $url and enter the code $code"
+  fi
+}
+
+# report <text|json> <state per tool...>: the tools' states, and each pending
+# attempt's link. Text lists only the tools that still need a login.
+report() {
+  local format="$1" tool state url code opt json='{}'
+  shift
+  for tool in $ALL_TOOLS; do
+    state="$1"
+    shift
+    url=""
+    code=""
+    if pending "$state" && attempt_running "$tool"; then
+      url=$(attempt_url "$tool")
+      code=$(attempt_code "$tool")
+    fi
+    opt=false
+    optional "$tool" && opt=true
+    if [ "$format" = json ]; then
+      json=$(jq -c --arg t "$tool" --arg s "$state" --arg u "$url" --arg c "$code" --argjson o "$opt" \
+        '.[$t] = {state: $s, url: (if $u == "" then null else $u end), code: (if $c == "" then null else $c end)}
+          + (if $o and $s != "off" then {optional: true} else {} end)' <<<"$json")
+    elif pending "$state"; then
+      # An optional tool is listed only when its attempt is running (the page
+      # or --optional started it), and never by the watcher; the watcher has
+      # given up on gh's scope refresh.
+      if [ "$opt" = true ]; then
+        [ "${DL_WATCH:-0}" = 1 ] && continue
+        attempt_running "$tool" || continue
+      fi
+      [ "${DL_WATCH:-0}" = 1 ] && [ "$tool" = gh ] && [ "$state" = scope ] && continue
+      describe "$tool" "$url" "$code" "$state"
+    fi
+  done
+  [ "$format" = json ] && echo "$json"
+  return 0
+}
+
+all_states() {
+  local tool
+  for tool in $ALL_TOOLS; do
+    tool_state "$tool"
+  done
+}
+
+# The state of one tool out of all_states' output.
+state_of() {
+  local tool="$1" states="$2" i=0 t
+  for t in $ALL_TOOLS; do
+    i=$((i + 1))
+    [ "$t" = "$tool" ] && sed -n "${i}p" <<<"$states"
+  done
+}
+
+cmd_status() {
+  local format=text arg
+  for arg in "$@"; do
+    case "$arg" in
+      --json) format=json ;;
+      --cached) DL_CACHED=1 ;;
+      *) usage ;;
+    esac
+  done
+  local states tool i=0
+  states=$(all_states)
+  if [ "$format" = text ]; then
+    for tool in $ALL_TOOLS; do
+      i=$((i + 1))
+      echo "$tool: $(sed -n "${i}p" <<<"$states")"
+    done
+  fi
+  # shellcheck disable=SC2086 # one word per tool
+  report "$format" $states
+}
+
+# Serialized so the page and the watcher never start the same login twice.
+cmd_start() {
+  local format=text tool started="" states state i _ arg with_optional=0
+  for arg in "$@"; do
+    case "$arg" in
+      --json) format=json ;;
+      --optional) with_optional=1 ;;
+      *) usage ;;
+    esac
+  done
+  install -d -m 0700 "$RUN_DIR"
+  exec 8>"$LOCK"
+  flock 8
+  # The watcher passes the states it just read (DL_STATES), so a pass costs one
+  # round of checks.
+  states=${DL_STATES:-$(all_states)}
+  i=0
+  for tool in $ALL_TOOLS; do
+    i=$((i + 1))
+    state=$(sed -n "${i}p" <<<"$states")
+    if ! pending "$state"; then
+      # Logged in some other way (or no longer wanted): a leftover attempt
+      # would only wait forever.
+      tmux kill-session -t "$(session "$tool")" 2>/dev/null
+      continue
+    fi
+    # Optional tools are started only on request; the watcher also leaves gh's
+    # scope refresh to a person (it needs them to approve).
+    if optional "$tool" && [ "$with_optional" != 1 ]; then continue; fi
+    if [ "${DL_WATCH:-0}" = 1 ] && [ "$tool" = gh ] && [ "$state" = scope ]; then continue; fi
+    attempt_running "$tool" && continue
+    if start_attempt "$tool" "$state"; then
+      started="$started $tool"
+    else
+      log "WARNING: could not start the $tool login"
+    fi
+  done
+  for tool in $started; do
+    for _ in $(seq "$LINK_WAIT"); do
+      [ -n "$(attempt_url "$tool")" ] && break
+      attempt_running "$tool" || break
+      sleep 1
+    done
+  done
+  flock -u 8
+  # shellcheck disable=SC2086 # one word per tool
+  report "$format" $states
+}
+
+# Sends the code to the waiting `claude auth login`, then waits for the login
+# to appear. A rejected code ends that attempt, so the next start (the page,
+# the watcher) offers a fresh link: Claude's link is good for one sign-in.
+cmd_code() {
+  local code="$1" s _
+  s=$(session claude)
+  # The code goes to a terminal as typed keys: printable characters only, so
+  # nothing can press Enter or a control key on its behalf.
+  if ! [[ "$code" =~ ^[[:graph:]]{1,2048}$ ]]; then
+    log "that is not a sign-in code (expected one word of printable characters)"
+    return 2
+  fi
+  if [ "$(tool_state claude)" = in ]; then
+    log "Claude is already logged in"
+    return 0
+  fi
+  install -d -m 0700 "$RUN_DIR"
+  exec 8>"$LOCK"
+  flock 8
+  if ! attempt_running claude; then
+    log "no Claude login in progress - run: dev-login start (or open the login page) for a sign-in link"
+    return 1
+  fi
+  tmux send-keys -t "$s" -l -- "$code"
+  tmux send-keys -t "$s" Enter
+  for _ in $(seq 30); do
+    if [ "$(tool_state claude)" = in ]; then
+      tmux kill-session -t "$s" 2>/dev/null
+      log "Claude is logged in"
+      return 0
+    fi
+    if pane claude | grep -q 'Invalid code'; then
+      tmux kill-session -t "$s" 2>/dev/null
+      log "Claude rejected the code - copy it whole, from the sign-in page of the current link. Each link works once: get a new one with dev-login start (or reload the login page)."
+      return 1
+    fi
+    attempt_running claude || break
+    sleep 1
+  done
+  tmux kill-session -t "$s" 2>/dev/null
+  log "Claude is still not logged in after the code - try again with a new link: dev-login start (or reload the login page)"
+  return 1
+}
+
+# Best effort: a failed notification is logged, never fatal. The URL may hold
+# a token, so it is never logged.
+notify() {
+  local title="$1" body="$2" click="$3"
+  [ -n "${DEV_NOTIFY_URL:-}" ] || return 0
+  if curl -fsS -m 10 -o /dev/null -H "Title: $title" ${click:+-H "Click: $click"} \
+    --data-binary "$body" "$DEV_NOTIFY_URL" 2>/dev/null; then
+    log "sent a notification to DEV_NOTIFY_URL"
+  else
+    log "WARNING: could not send the notification to DEV_NOTIFY_URL"
+  fi
+}
+
+# Where the page is, for messages: DEV_LOGIN_PAGE_URL, else its port.
+page_hint() {
+  if [ -n "${DEV_LOGIN_PAGE_URL:-}" ]; then
+    echo "$DEV_LOGIN_PAGE_URL"
+  elif [ -n "${DEV_LOGIN_PORT:-}" ]; then
+    echo "port $DEV_LOGIN_PORT of this container"
+  fi
+}
+
+on_signal() {
+  [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null
+  exit 0
+}
+
+# The gh half of the workspace clone (cbundy/dev-system#77): without a git
+# credential, dev-init's clone of DEV_REPO_URL waits for a GitHub login. Once
+# gh goes from logged out to logged in, the repo steps run again (they redo
+# `gh auth setup-git` first), logging to the watcher's output. Only on that
+# change, so a clone that fails for another reason is not retried every few
+# seconds.
+clone_after_gh_login() {
+  [ -n "${DEV_REPO_URL:-}" ] || return 0
+  case "$1" in
+    out) GH_WAS_OUT=1 ;;
+    in | scope)
+      [ "${GH_WAS_OUT:-0}" = 1 ] || return 0
+      GH_WAS_OUT=0
+      log "gh is logged in - cloning the workspace repo (dev-init --repo)"
+      dev-init --repo 8>&- 9>&-
+      ;;
+  esac
+}
+
+# Keeps the missing logins started until every required one is done: an
+# attempt that ended (an expired code, a rejected paste) is replaced, each new
+# link is logged once, and DEV_NOTIFY_URL hears when logins are first needed,
+# then hourly while they still are. It checks every WATCH_EVERY seconds at
+# first, then doubles the wait (up to WATCH_MAX) while nothing changes, and
+# starts over when the set of pending logins changes, so a login nobody
+# completes costs next to nothing (cbundy/dev-system#375). Optional tools
+# (DEV_LOGIN_OPTIONAL) are not waited for. gh's workflow scope needs a person
+# to approve a refresh, so the watcher tells them once (log and notification)
+# and then stops counting it.
+cmd_watch() {
+  local name="" lines last="" last_notify=0 now pending title body click page tool
+  local states sig="" prev_sig="" step="$WATCH_EVERY" state gave_up=0
+  case "${1:-}" in
+    --name) name="${2:-}" ;;
+    "") ;;
+    *) usage ;;
+  esac
+  name="${name:-${HOSTNAME:-$(cat /etc/hostname)}}"
+  page=$(page_hint)
+  trap on_signal TERM INT HUP
+  while :; do
+    states=$(all_states)
+    clone_after_gh_login "$(state_of gh "$states")"
+    if [ "$(state_of gh "$states")" = scope ] && [ "$gave_up" = 0 ]; then
+      gave_up=1
+      log "gh: logged in without the workflow scope - not refreshing it unattended; approve it on the login page${page:+ ($page)} or run: $(exec_hint 'gh auth refresh --scopes workflow')"
+      notify "GitHub CLI needs the workflow scope ($name)" "${page:+Open the login page: $page}" "$page"
+    fi
+    # The required logins still pending.
+    sig=""
+    for tool in $ALL_TOOLS; do
+      state=$(state_of "$tool" "$states")
+      pending "$state" || continue
+      optional "$tool" && continue
+      [ "$tool" = gh ] && [ "$state" = scope ] && continue
+      sig="$sig $tool=$state"
+    done
+    # Plain assignments in the subshell, not a `VAR=x cmd` prefix: a prefix exports them
+    # into the environment of the tmux servers a login starts.
+    lines=$(DL_WATCH=1; DL_STATES="$states"; cmd_start)
+    if [ -z "$sig" ]; then
+      [ -z "$last" ] || log "all logins are done"
+      return 0
+    fi
+    if [ "$lines" != "$last" ]; then
+      while IFS= read -r tool; do log "$tool"; done <<<"$lines"
+      [ -z "$page" ] || log "  or use the login page: $page"
+      last="$lines"
+    fi
+    now=$(date +%s)
+    if [ -n "${DEV_NOTIFY_URL:-}" ] && [ $((now - last_notify)) -ge "$NOTIFY_EVERY" ]; then
+      pending=$(awk -F: '{ printf "%s%s", (NR > 1 ? ", " : ""), $1 }' <<<"$lines")
+      title="Log in to $pending ($name)"
+      if [ -n "${DEV_LOGIN_PAGE_URL:-}" ]; then
+        body="Open the login page: $DEV_LOGIN_PAGE_URL"
+        click="$DEV_LOGIN_PAGE_URL"
+      else
+        body="$lines"
+        click=$(grep -oE 'https://[^ ]+' <<<"$lines" | head -n 1)
+      fi
+      notify "$title" "$body" "$click"
+      last_notify=$now
+    fi
+    if [ "$sig" = "$prev_sig" ]; then
+      step=$((step * 2))
+      [ "$step" -le "$WATCH_MAX" ] || step="$WATCH_MAX"
+    else
+      step="$WATCH_EVERY"
+    fi
+    prev_sig="$sig"
+    sleep "$step" 9>&- &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID"
+  done
+}
+
+cmd_serve() {
+  if ! [[ "${DEV_LOGIN_PORT:-}" =~ ^[0-9]+$ ]] || [ "$DEV_LOGIN_PORT" -lt 1 ] || [ "$DEV_LOGIN_PORT" -gt 65535 ]; then
+    log "ERROR: set DEV_LOGIN_PORT to the port for the login page (1-65535), not \"${DEV_LOGIN_PORT:-}\""
+    return 2
+  fi
+  exec node "${DEV_SYSTEM_SHARE:-/usr/local/share/dev-system}/dev-login-page.js"
+}
+
+if [ "$(id -u)" = 0 ]; then
+  # The logins land in /persist, which must stay node-owned.
+  log "ERROR: run as node, not root"
+  exit 1
+fi
+
+# Warn about unknown DEV_LOGIN_TOOLS names once, not once per check.
+wanted_tools >/dev/null
+
+case "${1:-}" in
+  status) cmd_status "${@:2}" ;;
+  start) cmd_start "${@:2}" ;;
+  watch) cmd_watch "${@:2}" ;;
+  serve) cmd_serve ;;
+  claude) [ $# -eq 2 ] || usage; cmd_code "$2" ;;
+  "" | -h | --help | help) usage ;;
+  -*) usage ;;
+  *) [ $# -eq 1 ] || usage; cmd_code "$1" ;;
+esac

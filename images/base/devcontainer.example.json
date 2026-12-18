@@ -1,0 +1,22 @@
+// A devcontainer.json for a repo that runs on the agent-stack base image as is. JSONC, as the
+// devcontainer.json spec allows. The image's own metadata supplies remoteUser, the /persist
+// environment, dev-init at post-start and the volumes shared by every repo on the Docker host:
+// gh, and dev-system-secrets (read-only), where the agentsview URL is set once per host
+// (images/base/README.md, "Central session history"). Never put that URL in this file.
+{
+  "name": "my-repo",
+
+  // The base image as is. For repo-specific tools, switch to a
+  // "build": { "dockerfile": "Dockerfile" } block with a Dockerfile that starts
+  // FROM ghcr.io/cbundy/agent-stack/base:1 (images/base/README.md, "Extending the image").
+  "image": "ghcr.io/cbundy/agent-stack/base:1",
+
+  "mounts": [
+    // Per-repo tool state. ${devcontainerId} is a hash of the workspace folder and this config
+    // file's path, stable across rebuilds, so each repo keeps its own logins and state. These
+    // cannot come from the image: the devcontainer CLI expands no variables in image metadata.
+    { "type": "volume", "source": "dev-system-${devcontainerId}-claude", "target": "/persist/claude" },
+    { "type": "volume", "source": "dev-system-${devcontainerId}-codex", "target": "/persist/codex" },
+    { "type": "volume", "source": "dev-system-${devcontainerId}-agentsview", "target": "/persist/agentsview" }
+  ]
+}

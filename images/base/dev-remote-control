@@ -1,0 +1,485 @@
+#!/bin/bash
+#
+# dev-remote-control: keeps Claude Code running with Remote Control enabled.
+#
+# The image's default command (see dev-entrypoint). Claude runs in the tmux
+# session `claude`, in one of two modes (DEV_REMOTE_CONTROL_MODE):
+#   session  (default) interactive Claude (`claude --remote-control <name>`):
+#            one session, reachable from claude.ai / the Claude app and
+#            locally with `tmux attach -t claude` (via docker exec / kubectl exec / coder ssh)
+#   server   `claude remote-control --name <name> --spawn worktree`: the
+#            container shows up as an environment in claude.ai / the Claude
+#            app, and each session started there gets its own Claude in its
+#            own git worktree (outside a git repo: all in the workspace,
+#            --spawn same-dir). tmux shows only the server.
+#
+# Usage:
+#   dev-remote-control              supervise Claude in the foreground
+#   dev-remote-control --post-start desktop hook (devcontainer postStartCommand):
+#                                   start the supervisor in the background if
+#                                   DEV_REMOTE_CONTROL=1, otherwise do nothing
+#
+# The supervisor:
+# - starts `dev-login watch` in the background; login policy is documented in
+#   images/base/README.md, First-run logins (cbundy/dev-system#74);
+# - waits for a claude.ai login (Remote Control does not work with an API key
+#   or a CLAUDE_CODE_OAUTH_TOKEN), polling `claude auth status` and logging a
+#   hint at start and then every few minutes;
+# - with DEV_CLAUDE_AUTH=api-key (claude-auth.sh) waits for the key file instead
+#   and starts interactive Claude headless on that key, without Remote Control
+#   (server mode falls back to this too, and no sessions are restored);
+# - marks the workspace as trusted and Remote Control as accepted, since
+#   nobody is at the terminal to answer the folder trust dialog (shown before
+#   anything else) or the one-time "Enable Remote Control?" prompt;
+# - in session mode, decides on every start whether to resume the workspace's
+#   last conversation (DEV_REMOTE_CONTROL_RESUME=1 and one exists) or start a
+#   fresh one, each with its own optional first message. The one-shot marker
+#   dev-restart-self --fresh leaves forces a fresh start once;
+# - in server mode, removes stale bridge worktrees before every start
+#   (dev-prune-worktrees --delete: orphaned, clean, pushed, idle 72h+;
+#   cbundy/dev-system#93);
+# - once per container start, resumes the other Remote Control sessions that
+#   were live when it stopped, in the tmux session `rc-restored`, without
+#   sending them a message (dev-remote-sessions, cbundy/dev-system#533), and
+#   records the live ones about every minute and on SIGTERM so a graceful stop
+#   is remembered too;
+# - restarts Claude when it exits (crash, /exit, an update restart), with a
+#   backoff, so a Claude that keeps exiting does not spin. Each start runs
+#   `claude` from PATH, so a version the auto-updater installed is picked up;
+# - on SIGTERM / SIGINT stops Claude and exits promptly.
+#
+# Environment:
+#   DEV_REMOTE_CONTROL       0 disables it: the container stays up, nothing starts
+#   DEV_REMOTE_CONTROL_MODE  session (default) or server, see above
+#   DEV_REMOTE_CONTROL_NAME  session (or environment) name in claude.ai
+#                            (default: the workspace's repo name, else the
+#                            one in DEV_REPO_URL, else the hostname)
+#   DEV_REMOTE_CONTROL_NAME_FORMAT
+#                            session mode: the name when DEV_REMOTE_CONTROL_NAME
+#                            is not set, with {name} replaced by that default
+#                            name, e.g. '🔄 {name} orchestrator'
+#   DEV_REMOTE_CONTROL_RESUME
+#                            session mode: 1 resumes the workspace's last
+#                            conversation on every start, see resume_session
+#   DEV_REMOTE_CONTROL_PROMPT
+#                            session mode: the first message of a fresh
+#                            conversation (e.g. a slash command)
+#   DEV_REMOTE_CONTROL_RESUME_PROMPT
+#                            session mode: the message sent when a
+#                            conversation is resumed
+#   DEV_REMOTE_CONTROL_RESTORE_HOURS
+#                            after a container restart, sessions started in
+#                            claude.ai that were live at the restart and last
+#                            seen live within this many hours (default 24) are
+#                            resumed, however long they sat idle, see
+#                            dev-remote-sessions; 0 turns it off
+#   DEV_REMOTE_CONTROL_SKIP_PERMISSIONS
+#                            1 runs Claude with --dangerously-skip-permissions
+#                            (server mode: --permission-mode bypassPermissions
+#                            for the sessions it spawns, with the disclaimer
+#                            accepted in .claude.json)
+#   DEV_REMOTE_CONTROL_POLL  seconds between login checks (default 30)
+#   DEV_LOGIN_TOOLS          the tools considered by dev-login (default
+#                            claude,codex,gh; empty: none), see dev-login
+#   OTEL_EXPORTER_OTLP_ENDPOINT
+#                            set: Claude exports OpenTelemetry metrics and
+#                            events there (see telemetry.sh)
+#   DEV_WORKSPACE            Claude's working directory, once it exists
+#                            (default: /workspaces/<repo name> with DEV_REPO_URL
+#                            set, see workspace.sh); until then the start
+#                            directory unless it is /, else $HOME
+set -u
+
+# shellcheck source=workspace.sh
+. /usr/local/share/dev-system/workspace.sh
+# shellcheck source=exec-hint.sh
+. "${DEV_SYSTEM_SHARE:-/usr/local/share/dev-system}/exec-hint.sh"
+# shellcheck source=claude-config.sh
+. "${DEV_SYSTEM_SHARE:-/usr/local/share/dev-system}/claude-config.sh"
+# shellcheck source=claude-auth.sh
+. "${DEV_SYSTEM_SHARE:-/usr/local/share/dev-system}/claude-auth.sh"
+
+SESSION=claude
+LOCK=/tmp/dev-remote-control.lock
+DESKTOP_LOG=/tmp/dev-remote-control.log
+POLL="${DEV_REMOTE_CONTROL_POLL:-30}"
+MODE="${DEV_REMOTE_CONTROL_MODE:-session}"
+REMIND_EVERY=10 # polls between repeated login reminders (5 min at the default)
+BACKOFF_MIN=5
+BACKOFF_MAX=300
+STABLE_AFTER=600 # a Claude that ran this long resets the backoff
+
+log() {
+  echo "dev-remote-control: $*" >&2
+}
+
+# The default session name: the workspace's repo name - the last part of its
+# origin URL, else the name of its git top-level directory - or, outside a git
+# repo, the name in DEV_REPO_URL (a clone still pending), else the hostname.
+default_name() {
+  local ws="$1" url name="" top
+  url=$(git -C "$ws" remote get-url origin 2>/dev/null) && name=$(repo_name "$url")
+  if [ -n "$name" ]; then
+    echo "$name"
+  elif top=$(git -C "$ws" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
+    basename "$top"
+  elif [ -n "${DEV_REPO_URL:-}" ] && name=$(repo_name "$DEV_REPO_URL") && [ -n "$name" ]; then
+    echo "$name"
+  else
+    echo "${HOSTNAME:-$(cat /etc/hostname)}"
+  fi
+}
+
+# The session name for workspace $1: DEV_REMOTE_CONTROL_NAME, else (session
+# mode) DEV_REMOTE_CONTROL_NAME_FORMAT with {name} replaced by the default
+# name, else the default name. The quoted replacement keeps a & in the name
+# literal (bash 5.2 patsub_replacement).
+session_name() {
+  local fmt="${DEV_REMOTE_CONTROL_NAME_FORMAT:-}" name
+  if [ -n "${DEV_REMOTE_CONTROL_NAME:-}" ]; then
+    echo "$DEV_REMOTE_CONTROL_NAME"
+  elif [ "$MODE" = session ] && [ -n "$fmt" ]; then
+    name=$(default_name "$1")
+    echo "${fmt//\{name\}/"$name"}"
+  else
+    default_name "$1"
+  fi
+}
+
+# The conversation to resume in workspace $1 (a physical path): the session ID
+# of the newest top-level transcript in its Claude project directory that
+# holds a user message. Claude names that directory after the path with every
+# character other than a letter or digit replaced by "-". A transcript
+# without a user message is a start nobody wrote to (only Remote Control
+# bookkeeping) and is skipped, and so is a session that is running or that
+# dev-remote-sessions restores (it comes back under its own name). The ID is passed to --resume rather than using --continue,
+# which picks the newest transcript even when it is such an empty one. Prints
+# nothing and fails when there is nothing to resume.
+resume_session() {
+  local dir f taken=""
+  dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/${1//[^a-zA-Z0-9]/-}"
+  [ -d "$dir" ] || return 1
+  if command -v dev-remote-sessions >/dev/null 2>&1; then
+    taken=$(timeout 20 dev-remote-sessions taken 9>&- 2>/dev/null)
+  fi
+  while IFS= read -r f; do
+    grep -qxF -- "${f%.jsonl}" <<< "$taken" && continue
+    if grep -q '"type":"user"' "$dir/$f" 2>/dev/null; then
+      echo "${f%.jsonl}"
+      return 0
+    fi
+  done < <(find "$dir" -maxdepth 1 -type f -name '*.jsonl' -printf '%T@ %f\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+  return 1
+}
+
+# Interruptible sleep: a trapped signal runs while bash waits on a background
+# job, but not while a foreground sleep is running.
+pause() {
+  sleep "$1" 9>&- &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID"
+}
+
+# Prints the login state: claude.ai (Remote Control works), none, or the other
+# auth method in use (api_key, oauth_token, api_key_helper, third_party).
+login_state() {
+  claude auth status --json 2>/dev/null \
+    | jq -r 'if .loggedIn == true then .authMethod else "none" end' 2>/dev/null \
+    | grep . || echo none
+}
+
+# Is claude one of the tools dev-login logs in (DEV_LOGIN_TOOLS)?
+dev_login_claude() {
+  ! claude_api_key_mode || return 1
+  case " ${DEV_LOGIN_TOOLS-claude,codex,gh} " in
+    *[\ ,]claude[\ ,]*) return 0 ;;
+  esac
+  return 1
+}
+
+# Starts `dev-login watch` unless it is already running. It exits by itself
+# when no required login remains (excluding gh scope), so it is called again
+# whenever Claude is found logged out. Its output is the supervisor's:
+# the container log.
+start_login_watch() {
+  [ -n "${DEV_LOGIN_TOOLS-claude,codex,gh}" ] || return 0
+  [ -n "${WATCH_PID:-}" ] && kill -0 "$WATCH_PID" 2>/dev/null && return 0
+  dev-login watch --name "$1" 9>&- &
+  WATCH_PID=$!
+}
+
+# Server mode only: removes the bridge worktrees earlier servers left behind.
+# Never fatal - a failed prune must not keep the server from starting.
+prune_worktrees() {
+  command -v dev-prune-worktrees >/dev/null 2>&1 || return 0
+  git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || return 0
+  timeout 300 dev-prune-worktrees --delete --workspace "$1" 9>&- 2>&1 | sed 's/^/dev-remote-control: /' >&2
+  return 0
+}
+
+wait_for_login() {
+  local name="$1" state polls=0 last=""
+  while :; do
+    state=$(login_state)
+    [ "$state" = claude.ai ] && break
+    if [ "$state" = none ] && dev_login_claude; then
+      start_login_watch "$name"
+    fi
+    if [ "$state" != "$last" ] || [ $((polls % REMIND_EVERY)) -eq 0 ]; then
+      if [ "$state" = none ] && dev_login_claude; then
+        log "Claude is not logged in - open the sign-in link dev-login logs (or the login page${DEV_LOGIN_PAGE_URL:+ at $DEV_LOGIN_PAGE_URL}), then paste the code: $(exec_hint 'dev-login <code>')"
+      elif [ "$state" = none ]; then
+        log "Claude is not logged in - run: $(exec_hint 'claude auth login')"
+      else
+        log "Claude is logged in with $state, but Remote Control needs a claude.ai subscription login (API keys and CLAUDE_CODE_OAUTH_TOKEN cannot be used) - run: $(exec_hint 'claude auth login')"
+      fi
+      log "  Claude starts as soon as the login appears (checking every ${POLL}s)."
+    fi
+    last=$state
+    polls=$((polls + 1))
+    pause "$POLL"
+  done
+  [ -z "$last" ] || log "Claude login found"
+}
+
+# API-key mode: waits until the key file is readable and non-blank, logging the
+# hint once and then every REMIND_EVERY polls. Starts nothing meanwhile.
+wait_for_api_key() {
+  local polls=0 f="${DEV_CLAUDE_API_KEY_FILE:-}" waited=0
+  until claude_api_key_ready; do
+    if [ $((polls % REMIND_EVERY)) -eq 0 ]; then
+      log "Claude API-key mode: ${f:-DEV_CLAUDE_API_KEY_FILE (unset)} is missing, empty or unreadable - provision it on the Docker host (<workspace_secrets_dir>/<owner>/<workspace>/anthropic-api-key); Claude starts as soon as it is readable"
+    fi
+    waited=1
+    polls=$((polls + 1))
+    pause "$POLL"
+  done
+  [ "$waited" = 0 ] || log "Claude API key file found"
+}
+
+# Records the live Remote Control sessions, so a restart can bring back the
+# ones that end gracefully too (dev-remote-sessions, cbundy/dev-system#533).
+# Never fatal and never slow.
+snapshot_sessions() {
+  ! claude_api_key_mode || return 0
+  command -v dev-remote-sessions >/dev/null 2>&1 || return 0
+  timeout 20 dev-remote-sessions snapshot 9>&- 2>&1 | sed 's/^/dev-remote-control: /' >&2
+  return 0
+}
+
+# Starts the sessions that were live when the container last stopped, once per
+# container start, in the background so the supervisor never waits on it.
+restore_sessions() {
+  ! claude_api_key_mode || return 0
+  command -v dev-remote-sessions >/dev/null 2>&1 || return 0
+  (timeout 300 dev-remote-sessions restore 2>&1 | sed 's/^/dev-remote-control: /' >&2) 9>&- &
+  return 0
+}
+
+# Stops Claude gracefully (SIGTERM to the pane's process group, so it can end
+# its Remote Control session), then removes the tmux session.
+stop_claude() {
+  local pid _
+  pid=$(tmux display-message -p -t "=$SESSION" '#{pane_pid}' 2>/dev/null) && [ -n "$pid" ] || return 0
+  kill -TERM -- "-$pid" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  tmux kill-session -t "=$SESSION" 2>/dev/null || true
+}
+
+on_signal() {
+  log "stopping"
+  [ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null
+  [ -n "${WATCH_PID:-}" ] && kill "$WATCH_PID" 2>/dev/null
+  snapshot_sessions
+  stop_claude
+  exit 0
+}
+
+supervise() {
+  local ws name spawn started ran status session backoff=$BACKOFF_MIN last_snapshot
+  local emode=$MODE headless=0
+  local status_file=/tmp/dev-remote-control.status
+  local -a args
+  trap on_signal TERM INT HUP
+
+  # A session left over from an earlier supervisor that was killed outright
+  # is replaced, so exactly one Claude runs.
+  tmux kill-session -t "=$SESSION" 2>/dev/null || true
+
+  # API-key mode: Claude runs headless on the key, always as the one
+  # interactive session (server mode needs Remote Control).
+  if claude_api_key_mode; then
+    headless=1
+    if [ "$MODE" = server ]; then
+      emode=session
+      log "Claude API-key mode: server mode needs Remote Control, so starting the headless interactive session instead"
+    fi
+  fi
+
+  # Which Remote Control sessions to bring back is decided now, before the
+  # worktree prune below, which must not remove their working directories.
+  if [ "$headless" = 0 ] && command -v dev-remote-sessions >/dev/null 2>&1; then
+    timeout 60 dev-remote-sessions plan 9>&- 2>&1 | sed 's/^/dev-remote-control: /' >&2
+  fi
+
+  # codex and gh logins are needed whether or not Claude is logged in.
+  ws=$(cd "$(workspace "$START_DIR")" && pwd -P)
+  start_login_watch "$(session_name "$ws")"
+
+  while :; do
+    ws=$(cd "$(workspace "$START_DIR")" && pwd -P)
+    if [ "$headless" = 1 ]; then
+      wait_for_api_key
+    else
+      wait_for_login "$(session_name "$ws")"
+    fi
+    # Again: a workspace cloned while waiting (dev-login clones it once gh is
+    # logged in) is used straight away; one cloned later, from the next start.
+    ws=$(cd "$(workspace "$START_DIR")" && pwd -P)
+    if [ "$emode" = server ] && [ "${DEV_REMOTE_CONTROL_SKIP_PERMISSIONS:-0}" = 1 ]; then
+      prepare_claude_config "$ws" 1
+    else
+      prepare_claude_config "$ws"
+    fi
+    name=$(session_name "$ws")
+    if [ "$emode" = server ]; then
+      # An explicit --spawn worktree outside a git repo is an error, which
+      # would only restart in a loop until a repo is cloned there.
+      spawn=worktree
+      if ! git -C "$ws" rev-parse --git-dir >/dev/null 2>&1; then
+        spawn=same-dir
+        log "WARNING: $ws is not a git repository - sessions share it (--spawn same-dir) instead of getting a worktree each"
+      fi
+      [ "$spawn" != worktree ] || prune_worktrees "$ws"
+      args=(remote-control --name "$name" --spawn "$spawn")
+      if [ "${DEV_REMOTE_CONTROL_SKIP_PERMISSIONS:-0}" = 1 ]; then
+        args+=(--permission-mode bypassPermissions)
+      fi
+    else
+      args=()
+      [ "$headless" = 1 ] || args=(--remote-control "$name")
+      if [ "${DEV_REMOTE_CONTROL_SKIP_PERMISSIONS:-0}" = 1 ]; then
+        # The flag-level setting skips the one-time bypass consent dialog
+        # without changing the persisted settings.
+        args+=(--dangerously-skip-permissions --settings '{"skipDangerousModePermissionPrompt":true}')
+      fi
+      # Decided again on every start, so after the first real conversation a
+      # crash loop resumes it each time and never re-sends the startup prompt.
+      # The prompts stay single arguments.
+      # `dev-restart-self --fresh` leaves a one-shot marker: this start begins a
+      # new conversation and deletes it, so the next start (a crash, a restart)
+      # resumes that new conversation again (cbundy/dev-system#268).
+      fresh_marker=${DEV_RESTART_SELF_DIR:-/persist/dev-restart-self}/fresh-conversation
+      fresh=0
+      if [ -e "$fresh_marker" ]; then
+        fresh=1
+        rm -f "$fresh_marker"
+        log "fresh conversation requested by dev-restart-self --fresh: not resuming this once"
+      fi
+      if [ "$fresh" = 0 ] && [ "${DEV_REMOTE_CONTROL_RESUME:-0}" = 1 ] && session=$(resume_session "$ws"); then
+        log "resuming the last conversation ($session) in ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/${ws//[^a-zA-Z0-9]/-}"
+        args+=(--resume "$session")
+        [ -z "${DEV_REMOTE_CONTROL_RESUME_PROMPT:-}" ] || args+=("$DEV_REMOTE_CONTROL_RESUME_PROMPT")
+      else
+        [ "${DEV_REMOTE_CONTROL_RESUME:-0}" != 1 ] || log "starting a fresh conversation"
+        [ -z "${DEV_REMOTE_CONTROL_PROMPT:-}" ] || args+=("$DEV_REMOTE_CONTROL_PROMPT")
+      fi
+    fi
+
+    rm -f "$status_file"
+    started=$(date +%s)
+    # The pane's shell turns on the opt-in telemetry export (telemetry.sh,
+    # cbundy/dev-system#68) and records Claude's exit status for the log line
+    # below. The switch is sourced in the pane, not here: a pane gets the tmux
+    # server's environment, and that server may already be running, started
+    # by dev-login from dev-init without it.
+    # shellcheck disable=SC2016
+    if tmux new-session -d -s "$SESSION" -c "$ws" \
+      bash -c 'f=$1; shift; . /usr/local/share/dev-system/telemetry.sh; claude "$@"; echo $? > "$f"' \
+      bash "$status_file" "${args[@]}" 9>&-; then
+      if [ "$headless" = 1 ]; then
+        log "started Claude headless on the API key (no Remote Control) in $ws - attach: $(exec_hint "tmux attach -t $SESSION")"
+      else
+        log "started Claude with Remote Control ($MODE mode) as \"$name\" in $ws - attach locally: $(exec_hint "tmux attach -t $SESSION")"
+      fi
+      restore_sessions
+      # The first snapshot comes soon, so the new conversation is known as the
+      # supervisor's even if the container is killed within the minute.
+      last_snapshot=$(($(date +%s) - 50))
+      while tmux has-session -t "=$SESSION" 2>/dev/null; do
+        pause 2
+        if [ "$headless" = 0 ] && [ $(($(date +%s) - last_snapshot)) -ge 60 ]; then
+          snapshot_sessions
+          last_snapshot=$(date +%s)
+        fi
+      done
+    else
+      log "WARNING: could not start the tmux session for Claude"
+    fi
+    ran=$(($(date +%s) - started))
+    status=$(cat "$status_file" 2>/dev/null || echo "unknown")
+
+    [ "$ran" -lt "$STABLE_AFTER" ] || backoff=$BACKOFF_MIN
+    log "Claude exited (status $status) after ${ran}s - restarting in ${backoff}s"
+    pause "$backoff"
+    backoff=$((backoff * 2))
+    [ "$backoff" -le "$BACKOFF_MAX" ] || backoff=$BACKOFF_MAX
+  done
+}
+
+START_DIR="$PWD"
+
+case "${1:-}" in
+  "") ;;
+  --post-start)
+    [ "${DEV_REMOTE_CONTROL:-0}" = 1 ] || exit 0
+    setsid -f "$0" >>"$DESKTOP_LOG" 2>&1 </dev/null
+    log "DEV_REMOTE_CONTROL=1: Claude Remote Control supervisor started in the background (log: $DESKTOP_LOG, attach: tmux attach -t $SESSION)"
+    exit 0
+    ;;
+  *)
+    echo "usage: dev-remote-control [--post-start]" >&2
+    exit 2
+    ;;
+esac
+
+case "$MODE" in
+  session | server) ;;
+  *)
+    log "ERROR: DEV_REMOTE_CONTROL_MODE must be session or server, not \"$MODE\""
+    exit 2
+    ;;
+esac
+
+# The conversation settings only apply to the one interactive session.
+if [ "$MODE" = server ] && ! claude_api_key_mode; then
+  for var in DEV_REMOTE_CONTROL_RESUME DEV_REMOTE_CONTROL_PROMPT DEV_REMOTE_CONTROL_RESUME_PROMPT DEV_REMOTE_CONTROL_NAME_FORMAT; do
+    [ -z "${!var:-}" ] || log "$var is ignored in server mode (session mode only)"
+  done
+fi
+
+if [ "$(id -u)" = 0 ]; then
+  # Claude's state in /persist must stay node-owned.
+  log "ERROR: run as node, not root - Claude would leave root-owned state in ${CLAUDE_CONFIG_DIR:-/persist/claude}"
+  exit 1
+fi
+
+if [ "${DEV_REMOTE_CONTROL:-1}" = 0 ]; then
+  log "DEV_REMOTE_CONTROL=0: not starting Claude. The container stays up - open a shell with: $(exec_hint bash)"
+  trap 'exit 0' TERM INT HUP
+  pause infinity
+fi
+
+# One supervisor per container: a second one (e.g. the desktop hook after the
+# entrypoint already started one) exits quietly. Children never inherit the
+# lock (9>&-), so it is released as soon as the supervisor exits.
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  log "already running"
+  exit 0
+fi
+
+supervise

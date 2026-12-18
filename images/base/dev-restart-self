@@ -1,0 +1,406 @@
+#!/bin/sh
+# dev-restart-self - upgrade the Coder workspace this session runs in, safely (cbundy/dev-system#263).
+#
+#   dev-restart-self [--upgrade]            ask Coder for one start build on the running workspace
+#                                           (default). The build replaces the container, so a moved
+#                                           image tag or a new template version is picked up. No stop
+#                                           request is sent. If Coder rejects it (any 4xx), fall back
+#                                           to --restart --upgrade on its own and say why.
+#   dev-restart-self --restart [--upgrade]  schedule a one-off autostart a few minutes ahead, then
+#                                           stop the workspace; Coder starts it again by itself.
+#                                           With --upgrade, automatic updates are set to "always" for
+#                                           that start so it also picks up the active template version.
+#   dev-restart-self --resume               after the restart: report the last request, restore the
+#                                           autostart schedule and automatic_updates saved before a
+#                                           --restart, and delete the marker. dev-init calls this on
+#                                           every start. With no marker it does nothing, exits 0 and
+#                                           makes no request.
+#   dev-restart-self --parameter name=value ...
+#                                           repeatable: put the values in the build's
+#                                           rich_parameter_values (the start build, or with --restart
+#                                           the stop build, whose values the autostarted build keeps),
+#                                           then read the build's parameters back and exit non-zero if
+#                                           any did not take. This is how a mutable parameter
+#                                           (remote_control_resume, image, ...) is changed from inside
+#                                           the workspace: `coder start|restart|update --parameter` is
+#                                           silently ignored for an existing workspace
+#                                           (cbundy/dev-system#268).
+#   dev-restart-self --fresh ...            the next start begins a new Claude conversation instead of
+#                                           resuming the last one, once. Leaves a marker that
+#                                           dev-remote-control consumes; remote_control_resume is not
+#                                           changed, so later restarts resume again.
+#                                           --fresh affects only the main conversation: the other live
+#                                           Remote Control sessions (started in claude.ai) are recorded
+#                                           before the restart and brought back without a message.
+#                                           See images/base/README.md, "Restoring Remote Control
+#                                           sessions after a restart", for eligibility and settings.
+#   dev-restart-self --dry-run ...          print each request (method, path, body) and send nothing.
+#                                           Fails like the real run when no token is found.
+#   dev-restart-self --check                answer only "could this workspace restart itself": resolve
+#                                           the workspace id, URL and token as a real run does, send
+#                                           no request and write nothing. Exit 0 = credentials found
+#                                           (prints the token source), 1 = missing (the message the
+#                                           real run would die with), 2 = usage (also what an older
+#                                           image without --check returns). Takes no other flag.
+#
+# Why this exists: `coder restart|stop|update <your own workspace>` stops the workspace first,
+# which kills the session that would start it again, so it stays stopped (testbed builds #6, #8,
+# #10). The plugin's forbid-coder-self hook refuses those commands. Never start the workspace by
+# hand after this script ran: it comes back by itself.
+#
+# Credentials (first found wins):
+#   token  CODER_SESSION_TOKEN, then $DEV_SECRETS_DIR/coder-session-token, then
+#          ${CODER_CONFIG_DIR:-$HOME/.config/coderv2}/session
+#   url    CODER_URL, then ${CODER_CONFIG_DIR:-$HOME/.config/coderv2}/url, then CODER_AGENT_URL
+# The workspace agent's own token (CODER_AGENT_TOKEN) cannot create builds, so a user session token
+# is needed. The token is never put on a command line: it goes to curl as a header in a --config
+# read from stdin, so it never shows up in `ps`, and it is never printed.
+#
+# State lives in ${DEV_RESTART_SELF_DIR:-/persist/dev-restart-self}:
+#   pending.json     the schedule and automatic_updates saved by --restart, removed by --resume
+#   last-request     what the last run asked for (mode, time, build number), removed by --resume
+#   fresh-conversation  one-shot marker from --fresh, deleted by dev-remote-control when it starts Claude
+# DEV_RESTART_SELF_DELAY_MIN (default 3, minimum 2) is how far ahead the one-off autostart is set.
+set -eu
+
+STATE_DIR=${DEV_RESTART_SELF_DIR:-/persist/dev-restart-self}
+MARKER=$STATE_DIR/pending.json
+FRESH=$STATE_DIR/fresh-conversation
+LAST=$STATE_DIR/last-request
+CONFIG_DIR=${CODER_CONFIG_DIR:-$HOME/.config/coderv2}
+
+MODE=start
+UPGRADE=0
+DRY=0
+RESUME=0
+CHECK=0
+TOKEN_SOURCE=""
+NFLAGS=0
+WANT_FRESH=0
+PARAMS=""  # one name=value per line
+
+say() { printf 'dev-restart-self: %s\n' "$*" >&2; }
+die() { say "$*"; exit 1; }
+
+usage() {
+  echo "usage: dev-restart-self [--upgrade | --restart [--upgrade] | --resume] [--parameter name=value]... [--fresh] [--dry-run] | --check" >&2
+  exit 2
+}
+
+add_param() { # name=value
+  case $1 in
+    ?*=*) PARAMS=${PARAMS:+$PARAMS
+}$1 ;;
+    *) say "--parameter needs name=value, got \"$1\"."; usage ;;
+  esac
+}
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) CHECK=1 ;;
+    --upgrade) UPGRADE=1 ;;
+    --restart) MODE=restart ;;
+    --resume) RESUME=1 ;;
+    --dry-run) DRY=1 ;;
+    --fresh) WANT_FRESH=1 ;;
+    --parameter)
+      [ $# -ge 2 ] || { say "--parameter needs name=value."; usage; }
+      add_param "$2"
+      shift
+      ;;
+    --parameter=*) add_param "${1#--parameter=}" ;;
+    -h | --help) usage ;;
+    *) usage ;;
+  esac
+  [ "$1" = --check ] || NFLAGS=1
+  shift
+done
+[ "$CHECK" = 0 ] || [ "$NFLAGS" = 0 ] || { say "--check takes no other flag."; usage; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+read_first_line() { # file: first line, trimmed; fails if unreadable or empty
+  [ -r "$1" ] || return 1
+  v=$(head -n 1 "$1" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  [ -n "$v" ] || return 1
+  printf '%s' "$v"
+}
+
+resolve_token() {
+  if [ -n "${CODER_SESSION_TOKEN:-}" ]; then
+    TOKEN=$CODER_SESSION_TOKEN
+    TOKEN_SOURCE="env"
+  elif TOKEN=$(read_first_line "${DEV_SECRETS_DIR:-/run/secrets/dev-system}/coder-session-token"); then
+    TOKEN_SOURCE="secrets file"
+  elif TOKEN=$(read_first_line "$CONFIG_DIR/session"); then
+    TOKEN_SOURCE="coder config"
+  else
+    TOKEN=""
+  fi
+}
+
+resolve_url() {
+  if [ -n "${CODER_URL:-}" ]; then
+    URL=$CODER_URL
+  elif URL=$(read_first_line "$CONFIG_DIR/url"); then
+    :
+  elif [ -n "${CODER_AGENT_URL:-}" ]; then
+    URL=$CODER_AGENT_URL
+  else
+    URL=""
+  fi
+  URL=${URL%/}
+}
+
+# The one place a request is made. Sets API_CODE (HTTP status) and API_BODY (response file).
+api() { # method path [body]
+  _m=$1 _p=$2 _b=${3-}
+  API_BODY=$tmp/response.json
+  : > "$API_BODY"
+  if [ "$DRY" = 1 ]; then
+    printf 'dry-run: %s %s%s\n' "$_m" "$_p" "${_b:+ $_b}"
+    printf '{}' > "$API_BODY"
+    API_CODE=200
+    return 0
+  fi
+  if [ -n "$_b" ]; then
+    API_CODE=$(printf 'header = "Coder-Session-Token: %s"\n' "$TOKEN" |
+      curl -sS -K - -X "$_m" -H 'Content-Type: application/json' -d "$_b" \
+        -o "$API_BODY" -w '%{http_code}' "$URL$_p") || API_CODE=000
+  else
+    API_CODE=$(printf 'header = "Coder-Session-Token: %s"\n' "$TOKEN" |
+      curl -sS -K - -X "$_m" -o "$API_BODY" -w '%{http_code}' "$URL$_p") || API_CODE=000
+  fi
+}
+
+ok() { case $API_CODE in 2??) return 0 ;; *) return 1 ;; esac; }
+
+api_message() { jq -r '.message // empty' "$API_BODY" 2>/dev/null | head -n 1; }
+
+record_last() { # mode
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  _n=$(jq -r '.build_number // "unknown"' "$API_BODY" 2>/dev/null || echo unknown)
+  printf 'mode=%s time=%s build=%s\n' "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$_n" > "$LAST" 2>/dev/null || true
+}
+
+need_creds() {
+  [ -n "${CODER_WORKSPACE_ID:-}" ] || die "not running in a Coder workspace (CODER_WORKSPACE_ID is unset); nothing to do."
+  resolve_url
+  [ -n "$URL" ] || die "no Coder URL (set CODER_URL, or run 'coder login'): see \"Coder CLI\" in images/base/README.md."
+  resolve_token
+  if [ -z "$TOKEN" ]; then
+    die "no Coder session token (CODER_SESSION_TOKEN, \$DEV_SECRETS_DIR/coder-session-token or $CONFIG_DIR/session): see \"Coder CLI\" in images/base/README.md."
+  fi
+}
+
+WS_PATH=/api/v2/workspaces/${CODER_WORKSPACE_ID:-}
+
+# Read the workspace; sets WS (JSON). Refuses unless the latest build is start/running.
+load_workspace() {
+  api GET "$WS_PATH"
+  ok || die "could not read the workspace (HTTP $API_CODE $(api_message))."
+  WS=$(cat "$API_BODY")
+  [ "$DRY" = 1 ] && return 0
+  _t=$(printf '%s' "$WS" | jq -r '.latest_build.transition // ""')
+  _s=$(printf '%s' "$WS" | jq -r '.latest_build.status // ""')
+  if [ "$_t" != start ] || [ "$_s" != running ]; then
+    die "refusing: the latest build is $_t/$_s, not start/running. Nothing was changed."
+  fi
+}
+
+# One-shot marker: the next dev-remote-control start begins a new conversation.
+write_fresh() {
+  [ "$WANT_FRESH" = 1 ] || return 0
+  if [ "$DRY" = 1 ]; then
+    say "dry-run: would write $FRESH"
+    return 0
+  fi
+  { mkdir -p "$STATE_DIR" && : > "$FRESH"; } 2>/dev/null ||
+    die "cannot write $FRESH; nothing was changed. Run dev-doctor for the fix (dev-init creates $STATE_DIR on start)."
+}
+drop_fresh() { if [ "$WANT_FRESH" = 1 ] && [ "$DRY" = 0 ]; then rm -f "$FRESH"; fi; }
+
+# Records the live Remote Control sessions so they are resumed after the restart.
+# A failure is a warning: it must never keep the restart from happening.
+snapshot_sessions() {
+  [ "$DRY" = 0 ] || return 0
+  command -v dev-remote-sessions >/dev/null 2>&1 || return 0
+  dev-remote-sessions snapshot >&2 || say "warning: could not record the live Remote Control sessions; they may not come back after the restart."
+}
+
+# rich_parameter_values JSON array from PARAMS.
+params_json() {
+  printf '%s\n' "$PARAMS" | jq -Rn '[inputs | select(length > 0) | index("=") as $i | {name: .[:$i], value: .[$i + 1:]}]'
+}
+
+# After a build with --parameter: the build's own parameters must hold every requested value.
+verify_params() {
+  [ -n "$PARAMS" ] && [ "$DRY" = 0 ] || return 0
+  _id=$(jq -r '.id // empty' "$API_BODY" 2>/dev/null)
+  [ -n "$_id" ] || { say "ERROR: the build response has no id, so the parameters cannot be verified."; return 1; }
+  api GET "/api/v2/workspacebuilds/$_id/parameters"
+  ok || { say "ERROR: could not read back the build's parameters (HTTP $API_CODE $(api_message))."; return 1; }
+  _bad=0
+  while IFS= read -r _kv; do
+    [ -n "$_kv" ] || continue
+    _n=${_kv%%=*} _v=${_kv#*=}
+    _got=$(jq -r --arg n "$_n" '[.[] | select(.name == $n) | .value][0] // "<unset>"' "$API_BODY")
+    if [ "$_got" = "$_v" ]; then
+      say "parameter $_n=$_v took effect."
+    else
+      say "ERROR: parameter $_n is \"$_got\" in build $_id, not \"$_v\"."
+      _bad=1
+    fi
+  done <<VALS
+$PARAMS
+VALS
+  return $_bad
+}
+
+print_goodbye() {
+  say "this session will end now and the workspace comes back by itself. Do not start the workspace by hand."
+}
+
+# ---- resume ----------------------------------------------------------------
+
+do_resume() {
+  if [ -f "$LAST" ]; then
+    say "last request: $(cat "$LAST")"
+    rm -f "$LAST"
+  fi
+  [ -f "$MARKER" ] || return 0
+  say "restoring the autostart schedule and automatic updates saved before the restart."
+  _sched=$(jq -c '.autostart_schedule' "$MARKER") || {
+    say "WARNING: $MARKER is unreadable; the one-off autostart may keep firing daily. Fix: restore the workspace's autostart by hand and delete the marker."
+    return 1
+  }
+  _upd=$(jq -r '.automatic_updates // "never"' "$MARKER")
+  need_creds
+  api PUT "$WS_PATH/autostart" "{\"schedule\":$_sched}"
+  if ! ok; then
+    say "WARNING: could not restore the autostart schedule (HTTP $API_CODE $(api_message)); keeping $MARKER. The one-off schedule would keep firing daily. Run 'dev-restart-self --resume' again."
+    return 1
+  fi
+  api PUT "$WS_PATH/autoupdates" "{\"automatic_updates\":\"$_upd\"}"
+  if ! ok; then
+    say "WARNING: could not restore automatic_updates (HTTP $API_CODE $(api_message)); keeping $MARKER. Run 'dev-restart-self --resume' again."
+    return 1
+  fi
+  [ "$DRY" = 1 ] || rm -f "$MARKER"
+  say "restored (autostart_schedule=$_sched, automatic_updates=$_upd)."
+}
+
+# ---- start mode ------------------------------------------------------------
+
+do_start() {
+  load_workspace
+  if [ "$DRY" = 1 ]; then
+    _v='<template_active_version_id>'
+  else
+    _v=$(printf '%s' "$WS" | jq -r '.template_active_version_id // empty')
+    [ -n "$_v" ] || die "the workspace has no template_active_version_id; nothing was changed."
+  fi
+  if [ -n "$PARAMS" ]; then
+    _body=$(jq -cn --arg v "$_v" --argjson p "$(params_json)" '{transition:"start",template_version_id:$v,rich_parameter_values:$p}')
+  else
+    _body=$(jq -cn --arg v "$_v" '{transition:"start",template_version_id:$v}')
+  fi
+  write_fresh
+  snapshot_sessions
+  print_goodbye
+  api POST "$WS_PATH/builds" "$_body"
+  if ok; then
+    record_last start
+    say "start build requested."
+    verify_params || die "a requested parameter did not take effect; the workspace is restarting anyway."
+    return 0
+  fi
+  case $API_CODE in
+    4??)
+      say "Coder rejected the start build (HTTP $API_CODE: $(api_message)); falling back to a scheduled restart with --upgrade."
+      drop_fresh
+      MODE=restart
+      UPGRADE=1
+      do_restart
+      ;;
+    *) drop_fresh; die "the start build request failed (HTTP $API_CODE $(api_message)); nothing was stopped." ;;
+  esac
+}
+
+# ---- restart mode ----------------------------------------------------------
+
+do_restart() {
+  load_workspace
+  if [ "$DRY" = 0 ]; then
+    _tid=$(printf '%s' "$WS" | jq -r '.template_id // empty')
+    api GET "/api/v2/templates/$_tid"
+    ok || die "could not read the template (HTTP $API_CODE $(api_message)); nothing was changed."
+    [ "$(jq -r '.allow_user_autostart' "$API_BODY")" = true ] ||
+      die "refusing: the template does not allow user autostart, so the workspace would not come back. Nothing was changed."
+  fi
+
+  _delay=${DEV_RESTART_SELF_DELAY_MIN:-3}
+  case $_delay in '' | *[!0-9]*) _delay=3 ;; esac
+  [ "$_delay" -ge 2 ] || _delay=2
+  _now=${DEV_RESTART_SELF_NOW:-$(date -u +%s)}
+  _cron="CRON_TZ=UTC $(date -u -d "@$((_now + _delay * 60))" '+%-M %-H') * * *"
+
+  if [ "$DRY" = 1 ]; then
+    say "dry-run: would save the current autostart_schedule and automatic_updates to $MARKER"
+  elif [ ! -f "$MARKER" ]; then
+    # Keep an existing marker: its values are the real prior state, ours would be the one-off.
+    mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR; nothing was changed. Run dev-doctor for the fix (dev-init creates it on start)."
+    printf '%s' "$WS" | jq '{autostart_schedule: (.autostart_schedule // null), automatic_updates: (.automatic_updates // "never")}' > "$MARKER" ||
+      die "cannot write $MARKER; nothing was changed."
+  fi
+
+  write_fresh
+  snapshot_sessions
+
+  api PUT "$WS_PATH/autostart" "$(jq -cn --arg s "$_cron" '{schedule:$s}')"
+  ok || { undo "could not set the one-off autostart (HTTP $API_CODE $(api_message))"; }
+  if [ "$UPGRADE" = 1 ]; then
+    api PUT "$WS_PATH/autoupdates" '{"automatic_updates":"always"}'
+    ok || { undo "could not set automatic_updates (HTTP $API_CODE $(api_message))"; }
+  fi
+  print_goodbye
+  if [ -n "$PARAMS" ]; then
+    _stop=$(jq -cn --argjson p "$(params_json)" '{transition:"stop",rich_parameter_values:$p}')
+  else
+    _stop='{"transition":"stop"}'
+  fi
+  api POST "$WS_PATH/builds" "$_stop"
+  ok || { undo "could not request the stop (HTTP $API_CODE $(api_message))"; }
+  record_last restart
+  say "stop requested; the workspace restarts at: $_cron"
+  verify_params || die "a requested parameter did not take effect in the stop build; the autostarted build keeps the values of the stop build."
+}
+
+undo() { # reason: a step failed before the stop; put the saved state back
+  say "$1; undoing the changes made so far."
+  drop_fresh
+  if [ "$DRY" = 0 ]; then
+    do_resume || true
+  fi
+  exit 1
+}
+
+# ---- main ------------------------------------------------------------------
+
+if [ "$CHECK" = 1 ]; then
+  need_creds
+  say "credentials found (token from $TOKEN_SOURCE)"
+  exit 0
+fi
+
+if [ "$RESUME" = 1 ]; then
+  do_resume
+  exit $?
+fi
+
+need_creds
+case $MODE in
+  start) do_start ;;
+  restart) do_restart ;;
+esac
