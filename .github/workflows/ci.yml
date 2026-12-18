@@ -1,0 +1,68 @@
+name: CI
+
+# The two gates every change passes, the same two commands a person or an agent
+# runs locally: `sh scripts/lint.sh` and `sh scripts/test.sh`. Its `ci` job is the
+# one name a branch-protection rule needs: green only when both passed.
+#
+# The image itself is built and tested in containers by publish-base-image.yml,
+# on every pull request that touches images/base/.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # ubuntu-latest ships shellcheck; LINT_REQUIRE_SHELLCHECK makes a missing one a
+      # failure, so lint can never silently drop to syntax-only checks.
+      - name: Lint
+        env:
+          LINT_REQUIRE_SHELLCHECK: "1"
+        run: sh scripts/lint.sh
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Test
+        run: sh scripts/test.sh
+
+  ci:
+    name: ci
+    needs: [lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require lint and test to have passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(to_entries[]; .value.result == "success")' > /dev/null

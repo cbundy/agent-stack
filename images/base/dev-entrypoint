@@ -1,0 +1,102 @@
+#!/bin/bash
+#
+# dev-entrypoint: the dev-system base image's ENTRYPOINT (under tini).
+#
+# Runs dev-init, then the container's command. The default command (the
+# image CMD) is dev-remote-control, which keeps Claude Code running with
+# Remote Control; any other command (`docker run IMAGE bash`, a k8s `args:`, a
+# CI step) runs instead, with its exit status passed through.
+#
+# The command runs as a child. On a stop (tini forwards TERM here) the
+# entrypoint forwards TERM, INT and HUP to it, waits for it to exit, runs the
+# stop drop-ins (/usr/local/share/dev-system/stop.d/*, each bounded by 10s,
+# output to stderr; the factory image's sends the heartbeat's final beat) and
+# exits with the command's status (128+N when a signal killed it).
+#
+# dev-init runs in the workspace (see workspace.sh): $DEV_WORKSPACE once it
+# exists, else the start directory (the image WORKDIR or the runtime's working
+# directory) unless that is /, else $HOME. On a first start with DEV_REPO_URL,
+# dev-init clones the repo into $DEV_WORKSPACE itself. The command still
+# starts in the original directory. dev-init is best-effort and time-limited,
+# so it never blocks start-up for long, and its report goes to stderr so it
+# never mixes with the command's own output. The limit leaves room for the
+# clone's own 120s and the checks after it.
+#
+# Desktop dev containers do not use this: the devcontainer CLI and VS Code
+# replace the entrypoint (overrideCommand), and the image metadata's
+# postStartCommand runs dev-init instead.
+set -u
+
+# Also derives (and exports) DEV_WORKSPACE from DEV_REPO_URL, for dev-init and
+# the command alike.
+# shellcheck source=workspace.sh
+. /usr/local/share/dev-system/workspace.sh
+
+log() {
+  echo "dev-entrypoint: $*" >&2
+}
+
+if [ "$(id -u)" = 0 ]; then
+  # Run as root (docker run --user root), dev-init would leave root-owned
+  # files in the /persist volumes that node then cannot write.
+  log "running as root - dev-init skipped (it runs as node)"
+else
+  # shellcheck disable=SC2119 # the argument is optional; none means the default
+  ws=$(workspace)
+  ( cd "$ws" && timeout -k 10 300 dev-init ) >&2
+  case $? in
+    0) ;;
+    124 | 137) log "WARNING: dev-init did not finish within 300s - continuing without it" ;;
+    *) log "WARNING: dev-init failed - continuing without it" ;;
+  esac
+fi
+
+# An empty command (a runtime that clears the image CMD) means the default.
+[ "$#" -gt 0 ] || set -- dev-remote-control
+
+# Run the command as a child, not exec'd, so that on a stop this shell outlives
+# it and can run the stop drop-ins. stdin is passed through
+# explicitly: a background job in a non-interactive shell would get /dev/null.
+# That job would also start with INT and QUIT ignored (so a forwarded INT would
+# do nothing); perl (perl-base, always in the image) restores their defaults
+# and execs the command, so it behaves as it did under exec.
+perl -e '$SIG{INT} = "DEFAULT"; $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or do { warn "dev-entrypoint: cannot run $ARGV[0]: $!\n"; exit($!{ENOENT} ? 127 : 126) }' "$@" <&0 &
+child=$!
+
+# tini forwards the stop signal to this shell; hand it on, as the same signal.
+# shellcheck disable=SC2317,SC2329 # invoked by the traps
+forward() {
+  kill -s "$1" "$child" 2>/dev/null
+}
+trap 'forward TERM' TERM
+trap 'forward INT' INT
+trap 'forward HUP' HUP
+
+# `wait` returns as soon as a trapped signal arrives, so loop until the child
+# has really exited.
+status=0
+while :; do
+  wait "$child"
+  status=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+# A child that exited in the instant between the cut-short wait and the check
+# still has its real status: take it. When the wait above already collected it,
+# bash returns the saved status again (127 if it no longer knows the job, which
+# keeps the status already taken).
+wait "$child" 2>/dev/null
+rc=$?
+[ "$rc" = 127 ] || status=$rc
+
+# The stop drop-ins: every executable in stop.d, in name order, each bounded; stdout
+# stays the command's alone. An image built on this one adds its own (the factory
+# image's sends the heartbeat's final beat). Never as root.
+if [ "$(id -u)" != 0 ]; then
+  for stop in /usr/local/share/dev-system/stop.d/*; do
+    if [ -f "$stop" ] && [ -x "$stop" ]; then
+      timeout 10 "$stop" >&2
+    fi
+  done
+fi
+
+exit "$status"
