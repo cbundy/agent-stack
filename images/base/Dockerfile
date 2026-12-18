@@ -177,9 +177,9 @@ RUN arch=$(dpkg --print-architecture) \
 # ignored --parameter before (cbundy/dev-system#108). Bump all three ARGs
 # together when the server is upgraded (checksums: coder_<version>_checksums.txt
 # in the release).
-ARG CODER_VERSION=2.36.6
-ARG CODER_SHA256_AMD64=5579b42bb03e6aa646a9f190862e65a3dadfa6353296ba99553fe95b850329c2
-ARG CODER_SHA256_ARM64=8e87fd117dd76fbddd16be757803a58ae0cf11f52791d2ee97765d294e15bf9c
+ARG CODER_VERSION=2.39.4
+ARG CODER_SHA256_AMD64=b6ea29c51854447e7534b43ab19eccd37e3ce1f66393a67c4ac4257f7bdff7bf
+ARG CODER_SHA256_ARM64=884385b1fc5dd5caad8ba7568c6395bfddf8f74a6fb9015a410a2f9851a3b2cf
 RUN arch=$(dpkg --print-architecture) \
   && case "$arch" in \
     amd64) sha256="$CODER_SHA256_AMD64" ;; \
