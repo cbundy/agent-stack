@@ -44,6 +44,12 @@ one small and read the failing job's log when it fails.
 
 The version is `images/base/VERSION` (MAJOR.MINOR.PATCH): patch for fixes, minor for a new tool or
 capability, major for a breaking change to the contract in `images/base/README.md`. A release is a
-PR that changes that file, then the `Publish base image` workflow run by hand on `main`
-(`gh workflow run publish-base-image.yml`). It pushes `:1`, `:1.0`, `:1.0.0`, a dated tag and
-`sha-<short>`. The tags are mutable: the workflow rebuilds and re-pushes the current version weekly.
+PR that raises that file, then the `Publish base image` workflow run by hand on `main`
+(`gh workflow run publish-base-image.yml`). It builds and tests the image, pushes `:1`, `:1.0`,
+`:1.0.0`, a dated tag and `sha-<short>`, and tags the commit `v1.0.0` in git. A version is released
+once: the workflow refuses to release a version whose git tag is on another commit.
+
+The image tags are mutable: every week the workflow rebuilds the released commit (the git tag, not
+`main`) with fresh OS packages and tools and pushes the same tags again. So what is merged to
+`main` reaches no one until the next release, and an image tag and the git tag of one version
+always hold the same scripts.
