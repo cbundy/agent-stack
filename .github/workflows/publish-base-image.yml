@@ -9,11 +9,16 @@ name: Publish base image
 #
 # - pull_request: build + test only, never pushes.
 # - workflow_dispatch: the deliberate release, from main only - build, test,
-#   push the tags for the version in images/base/VERSION.
+#   push the tags for the version in images/base/VERSION, then tag the commit
+#   v<version> in git. A version is released once: with v<version> already on
+#   another commit the run fails and says to raise images/base/VERSION.
 # - schedule (weekly): rebuild with fresh OS packages and the latest tools and
 #   re-push the current VERSION's tags. Tags are mutable by design (see
-#   images/base/README.md). Only a version that has already been released by
-#   hand is refreshed, so a merged VERSION bump never publishes itself.
+#   images/base/README.md). It builds the released source, the commit tagged
+#   v<version>, never main's head, so an image tag and the git tag of the same
+#   version always hold the same scripts. A version with no git tag yet was never
+#   released by hand and is not built, so a merged VERSION bump never publishes
+#   itself.
 on:
   pull_request:
     paths:
@@ -46,12 +51,48 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tags: ${{ steps.meta.outputs.tags }}
       push: ${{ steps.push.outputs.push }}
+      sha: ${{ steps.source.outputs.sha }}
     steps:
+      # Full history, for the release tags the next step reads.
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # Which commit this run builds. A pull request and a release build the
+      # commit they run on; the weekly refresh builds the commit tagged
+      # v<version> (see the top of this file). A release whose version is
+      # already tagged on another commit stops here.
+      - name: Settle the source
+        id: source
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          version=$(tr -d '[:space:]' < images/base/VERSION)
+          released=$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)
+          sha=$GITHUB_SHA
+          case "$EVENT" in
+            schedule)
+              if [ -n "$released" ]; then
+                git checkout -q "$released"
+                sha=$released
+              fi
+              ;;
+            workflow_dispatch)
+              if [ -n "$released" ] && [ "$released" != "$GITHUB_SHA" ]; then
+                echo "::error::v$version is already released from ${released::7}. Raise images/base/VERSION in a pull request, then run this again."
+                exit 1
+              fi
+              ;;
+          esac
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "released=$released" >> "$GITHUB_OUTPUT"
+          echo "Building $sha (v$version is ${released:-not tagged yet})"
 
       - name: Compute version and tags
         id: meta
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           version=$(tr -d '[:space:]' < images/base/VERSION)
           if ! [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
@@ -61,7 +102,7 @@ jobs:
           major=${BASH_REMATCH[1]}
           minor=${BASH_REMATCH[2]}
           today=$(date -u +%Y%m%d)
-          short_sha=${GITHUB_SHA::7}
+          short_sha=${SOURCE_SHA::7}
           {
             echo "version=$version"
             echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -101,6 +142,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           VERSION: ${{ steps.meta.outputs.version }}
+          RELEASED: ${{ steps.source.outputs.released }}
         run: |
           case "$EVENT" in
             workflow_dispatch)
@@ -113,17 +155,12 @@ jobs:
               push=true
               ;;
             schedule)
-              # Refresh only a version that was already published deliberately.
-              # Anything other than "not found" is an error, so a broken
-              # refresh fails the run instead of silently skipping a week.
-              if out=$(docker manifest inspect "$IMAGE:$VERSION" 2>&1); then
+              # Refresh only a version that was released by hand: one with its git tag.
+              if [ -n "$RELEASED" ]; then
                 push=true
-              elif printf '%s\n' "$out" | grep -qiE 'manifest unknown|not found'; then
-                echo "::warning::$IMAGE:$VERSION is not published yet - run this workflow by hand on main to release it."
-                push=false
               else
-                echo "::error::Could not check $IMAGE:$VERSION: $out"
-                exit 1
+                echo "::warning::v$VERSION is not released yet - run this workflow by hand on main to release it."
+                push=false
               fi
               ;;
             *) push=false ;;
@@ -148,7 +185,7 @@ jobs:
           build-args: |
             CACHE_BUST=${{ steps.meta.outputs.cache_bust }}
             VERSION=${{ steps.meta.outputs.version }}
-            REVISION=${{ github.sha }}
+            REVISION=${{ steps.source.outputs.sha }}
             CREATED=${{ steps.meta.outputs.created }}
           cache-from: type=gha,scope=base-image
           cache-to: type=gha,scope=base-image,mode=max
@@ -187,8 +224,11 @@ jobs:
       matrix:
         group: [basics, init-plugins, devcontainer-telemetry, entrypoint, agentsview-repo, logins]
     steps:
+      # The tests of the commit that was built.
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.build.outputs.sha }}
 
       - name: Download image
         uses: actions/download-artifact@v4
@@ -225,7 +265,7 @@ jobs:
     if: needs.build.outputs.push == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - name: Download image
@@ -258,6 +298,23 @@ jobs:
             echo "digest: $(docker image inspect -f '{{index .RepoDigests 0}}' "$(head -n 1 <<< "$TAGS")")"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # A release tags its commit v<version>, so the source of every published
+      # version can be found, and read by an image built on this one. The weekly
+      # refresh builds that tag and leaves it alone.
+      - name: Tag the release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is already tagged"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/v$VERSION" -f "sha=$SHA" > /dev/null
+            echo "Tagged $SHA as v$VERSION"
+          fi
 
   # The one stable name for the whole workflow: green only when the build and
   # every test job succeeded, and the push job succeeded or was intentionally

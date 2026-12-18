@@ -1822,11 +1822,15 @@ is on; `OTEL_METRICS_INCLUDE_ACCOUNT_UUID=false` drops the account UUID and ID.
 The image version lives in `images/base/VERSION` (semver): patch for fixes, minor for a new
 tool or capability, major for a breaking change to the contract in this README.
 
-Each publish pushes `1`, `1.0`, `1.0.0`, a dated `1.0.0-YYYYMMDD` and `sha-<short commit>`.
+Each publish pushes `1`, `1.0`, `1.0.0`, a dated `1.0.0-YYYYMMDD` and `sha-<short commit>`, and
+a release also tags its commit `v1.0.0` in git: the source of that version. A version is released
+once; the workflow refuses a release whose version is already tagged on another commit.
 
 **Tags are mutable.** A weekly scheduled rebuild re-pushes the current version's tags with
 fresh OS packages and the latest tools, so `base:1` today is not byte-identical to `base:1`
-last week. The dated tag names the day an image was built, and `sha-` names the commit it
+last week. It builds the commit the git tag names, never `main`'s head, so the scripts in an
+image tag are always those of the git tag of the same version, and what is merged to `main`
+reaches no one before the next release. The dated tag names the day an image was built, and `sha-` names the commit it
 was built from; both help find a rollback point, but a rebuild on the same day (dated) or
 from the same commit (`sha-`) overwrites them too. **Pin by digest**
 (`base@sha256:...`) if you need reproducibility; the publish run's summary lists the
@@ -1883,11 +1887,13 @@ fails otherwise, and also checks the workflow matrix lists the same groups).
 - **Pull requests** touching `images/base/` or the workflow
   build and test the image. Nothing is pushed.
 - **Manual dispatch** on `main` (Actions tab, or `gh workflow run publish-base-image.yml`)
-  is the deliberate release: build, test, push the tags for the current `VERSION`. A
-  dispatch from any other branch fails, since it would overwrite the mutable tags.
-- **Weekly schedule** (Mondays, 05:17 UTC) rebuilds and re-pushes the current `VERSION`'s tags, but only once
-  that version has been released by hand, so merging a `VERSION` bump never publishes it
-  by itself. A failed check fails the run rather than skipping the week.
+  is the deliberate release: build, test, push the tags for the current `VERSION`, then tag
+  the commit `v<VERSION>` in git. A dispatch from any other branch fails, since it would
+  overwrite the mutable tags; so does one whose version is already tagged on another commit
+  (raise `VERSION` first).
+- **Weekly schedule** (Mondays, 05:17 UTC) rebuilds the commit tagged `v<VERSION>` and re-pushes
+  that version's tags, but only once the version has been released by hand, so merging a
+  `VERSION` bump never publishes it by itself.
 - The image is built once and saved as an artifact; the six test groups (`basics`,
   `init-plugins`, `devcontainer-telemetry`, `entrypoint`, `agentsview-repo`, `logins`) run as
   parallel jobs against it, and the push job (dispatch and schedule only) needs every one of them and
