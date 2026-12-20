@@ -356,7 +356,7 @@ check "server mode ignores resume, both prompts and the name format, logging eac
   for _ in \$(seq 15); do docker exec '$c' test -s /tmp/claude-starts && break; sleep 1; done
   docker exec '$c' cat /tmp/claude-starts
   docker logs '$c' 2>&1 | grep 'ignored in server mode'
-  [ \"\$(docker exec '$c' cat /tmp/claude-starts)\" = '/tmp remote-control --name rc-test --spawn same-dir' ] &&
+  [ \"\$(docker exec '$c' cat /tmp/claude-starts)\" = '/tmp remote-control --name rc-test --spawn same-dir --permission-mode auto' ] &&
   for v in RESUME PROMPT RESUME_PROMPT NAME_FORMAT; do
     docker logs '$c' 2>&1 | grep -qx \"dev-remote-control: DEV_REMOTE_CONTROL_\$v is ignored in server mode (session mode only)\" || exit 1
   done"
@@ -397,13 +397,21 @@ check "server mode: docker stop completes in under 10s with exit 0" stops_within
 
 c=$(run_bg -w /tmp -e STUB="$STUB" -e DEV_REMOTE_CONTROL_MODE=server -e DEV_REMOTE_CONTROL_NAME=rc-server \
   "$IMAGE" bash -c "touch /tmp/logged-in && $WITH_STUB exec dev-remote-control")
-check "server mode outside a git repo falls back to --spawn same-dir with a warning" bash -c "
+check "server mode outside a git repo falls back to --spawn same-dir with a warning, and spawns sessions in auto mode by default" bash -c "
   for _ in \$(seq 15); do docker exec '$c' test -s /tmp/claude-starts && break; sleep 1; done
   docker exec '$c' cat /tmp/claude-starts
-  [ \"\$(docker exec '$c' cat /tmp/claude-starts)\" = '/tmp remote-control --name rc-server --spawn same-dir' ] &&
+  [ \"\$(docker exec '$c' cat /tmp/claude-starts)\" = '/tmp remote-control --name rc-server --spawn same-dir --permission-mode auto' ] &&
   docker logs '$c' 2>&1 | grep -q 'not a git repository - sessions share it'"
 check "server mode without SKIP_PERMISSIONS leaves the bypass disclaimer alone" docker exec "$c" \
   jq -e '.bypassPermissionsModeAccepted == null' /persist/claude/.claude.json
+docker rm -f "$c" >/dev/null
+
+c=$(run_bg -w /tmp -e STUB="$STUB" -e DEV_REMOTE_CONTROL_MODE=server -e DEV_REMOTE_CONTROL_NAME=rc-server \
+  -e DEV_REMOTE_CONTROL_PERMISSION_MODE=default "$IMAGE" bash -c "touch /tmp/logged-in && $WITH_STUB exec dev-remote-control")
+check "server mode with DEV_REMOTE_CONTROL_PERMISSION_MODE=default passes no --permission-mode" bash -c "
+  for _ in \$(seq 15); do docker exec '$c' test -s /tmp/claude-starts && break; sleep 1; done
+  docker exec '$c' cat /tmp/claude-starts
+  [ \"\$(docker exec '$c' cat /tmp/claude-starts)\" = '/tmp remote-control --name rc-server --spawn same-dir' ]"
 docker rm -f "$c" >/dev/null
 
 c=$(run_bg -e DEV_REMOTE_CONTROL_MODE=bogus "$IMAGE")

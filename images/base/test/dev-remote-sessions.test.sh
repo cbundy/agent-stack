@@ -46,7 +46,7 @@ export TMUX_LOG="$tmp/tmux.log"
 
 export PATH="$tmp/bin:$PATH" HOME="$tmp/home" CLAUDE_CONFIG_DIR="$tmp/cfg" DEV_RESTART_SELF_DIR="$tmp/state" \
   DEV_REMOTE_SESSIONS_MARK_DIR="$tmp/mark" DEV_SYSTEM_SHARE="$tmp/share"
-unset DEV_REMOTE_CONTROL_RESTORE_HOURS DEV_REMOTE_SESSIONS_SOCKET DEV_REMOTE_CONTROL_MODE DEV_REMOTE_CONTROL_SKIP_PERMISSIONS
+unset DEV_REMOTE_CONTROL_RESTORE_HOURS DEV_REMOTE_SESSIONS_SOCKET DEV_REMOTE_CONTROL_MODE DEV_REMOTE_CONTROL_SKIP_PERMISSIONS DEV_REMOTE_CONTROL_PERMISSION_MODE
 mkdir -p "$HOME"
 
 sleep 600 &
@@ -321,14 +321,22 @@ grep -F -- "-c $cwd_c " "$TMUX_LOG" | grep -qF -- "--resume $C --remote-control 
   fail "an interactive session was not resumed as before: $(cat "$TMUX_LOG")"
 jq -e '.bypassPermissionsModeAccepted == true' "$tmp/cfg/.claude.json" > /dev/null ||
   fail "the bypass disclaimer was not pre-accepted for the reattached session"
-# Without skip permissions the server's default mode applies.
+# Without skip permissions the server's mode applies: DEV_REMOTE_CONTROL_PERMISSION_MODE, default auto.
 rm -rf "$tmp/state/remote-sessions" "$tmp/mark"/*
 rm -f "$tmp/cfg/sessions/"*.json
 rec 711 $G1 "$cwd_a" "claude:@0.%0" session_01Gee interactive 1 "$dead_pid" 9011 bridge-g sdk-cli
 : > "$TMUX_LOG"
 DEV_REMOTE_CONTROL_MODE=session "$HELPER" restore 2>/dev/null
-grep -qF -- "remote-control --session-id cse_01Gee" "$TMUX_LOG" || fail "not reattached without skip permissions: $(cat "$TMUX_LOG")"
-grep -qF -- "--permission-mode" "$TMUX_LOG" && fail "a permission mode was passed without skip permissions: $(cat "$TMUX_LOG")"
+grep -qF -- "remote-control --session-id cse_01Gee --permission-mode auto" "$TMUX_LOG" ||
+  fail "not reattached in auto mode without skip permissions: $(cat "$TMUX_LOG")"
+# DEV_REMOTE_CONTROL_PERMISSION_MODE=default passes no mode, so Claude's own settings decide.
+rm -rf "$tmp/state/remote-sessions" "$tmp/mark"/*
+rm -f "$tmp/cfg/sessions/"*.json
+rec 712 $G1 "$cwd_a" "claude:@0.%0" session_01Gee interactive 1 "$dead_pid" 9012 bridge-g sdk-cli
+: > "$TMUX_LOG"
+DEV_REMOTE_CONTROL_MODE=session DEV_REMOTE_CONTROL_PERMISSION_MODE=default "$HELPER" restore 2>/dev/null
+grep -qF -- "remote-control --session-id cse_01Gee" "$TMUX_LOG" || fail "not reattached with PERMISSION_MODE=default: $(cat "$TMUX_LOG")"
+grep -qF -- "--permission-mode" "$TMUX_LOG" && fail "a permission mode was passed with PERMISSION_MODE=default: $(cat "$TMUX_LOG")"
 
 # --- server mode: the supervisor's server takes its own sessions back (#695) ---------------------------
 # A --session-id reattach registers on the server's environment from the session's worktree, where its

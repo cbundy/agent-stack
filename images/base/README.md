@@ -951,6 +951,7 @@ Headless, the supervisor logs to the container log (`docker logs`, `kubectl logs
 | `DEV_REMOTE_CONTROL_RESUME_PROMPT` | unset | `session` mode: the message sent when a conversation is resumed, e.g. to re-arm a loop that did not survive the restart. |
 | `DEV_REMOTE_CONTROL_RESTORE_HOURS` | `24` | After a container restart, the other Remote Control sessions that were live at the restart and last seen live within this many hours are resumed, however long they sat idle. `0` turns it off. See [Restoring Remote Control sessions after a restart](#restoring-remote-control-sessions-after-a-restart). |
 | `DEV_REMOTE_CONTROL_SKIP_PERMISSIONS` | `0` | `1` runs Claude with `--dangerously-skip-permissions` (and skips its one-time consent dialog); in `server` mode, with `--permission-mode bypassPermissions` for the sessions it spawns, and `bypassPermissionsModeAccepted` set in `.claude.json`, since `claude remote-control` takes no `--settings` to skip the dialog per run. Only for a container you are happy to let act unsupervised. |
+| `DEV_REMOTE_CONTROL_PERMISSION_MODE` | `auto` | `server` mode: the permission mode (`--permission-mode`) of the sessions it spawns, and of a server-spawned session reattached after a restart. `acceptEdits`, `auto`, `dontAsk` or `plan`; `default` passes no mode, so Claude's own settings decide. An unknown value is logged and treated as `default`. `DEV_REMOTE_CONTROL_SKIP_PERMISSIONS=1` wins over it. `session` mode ignores it. |
 | `DEV_REMOTE_CONTROL_POLL` | `30` | Seconds between login checks. |
 | `DEV_CLAUDE_AUTH` | unset | `api-key` runs Claude on the key in `DEV_CLAUDE_API_KEY_FILE` through `apiKeyHelper`, headless in tmux, with no Remote Control. See [Claude API-key mode](#claude-api-key-mode). |
 | `DEV_CLAUDE_API_KEY_FILE` | unset | The file holding the Anthropic API key in API-key mode. Only the path is ever set, never the key. |
@@ -1027,8 +1028,9 @@ cwd, name, tmux target, `bridgeSessionId`, `procStart`) and deletes it on a grac
     `DEV_REMOTE_CONTROL_RESTORE_HOURS` after the restore.
   - Without a supervisor server (`session` mode) such a session is reattached with
     `claude remote-control --session-id cse_<id>` (its claude.ai session), with
-    `--permission-mode bypassPermissions` when `DEV_REMOTE_CONTROL_SKIP_PERMISSIONS=1`, the
-    server's own mode. Its history comes from claude.ai, so it needs no transcript, and one
+    the server's own mode: `--permission-mode bypassPermissions` when
+    `DEV_REMOTE_CONTROL_SKIP_PERMISSIONS=1`, else `DEV_REMOTE_CONTROL_PERMISSION_MODE`
+    (default `auto`). Its history comes from claude.ai, so it needs no transcript, and one
     claude.ai session is reattached once even when the server ran it under several local
     session IDs. `claude --resume` would not do: such a transcript records neither the
     claude.ai session nor the permission mode, so it would open a new claude.ai session in
@@ -1067,8 +1069,9 @@ This relies on Claude Code's `sessions/*.json` format, which is not documented; 
 records are skipped with a log line.
 Tests: `images/base/test/dev-remote-sessions.test.sh` (part of `sh scripts/test.sh`).
 
-**Permissions.** The main Claude and newly spawned sessions use their normal permission
-mode unless `DEV_REMOTE_CONTROL_SKIP_PERMISSIONS=1`; for restored sessions, see the
+**Permissions.** In `server` mode, newly spawned sessions start in auto mode
+(`DEV_REMOTE_CONTROL_PERMISSION_MODE`, default `auto`). The main Claude of `session` mode
+uses its normal permission mode. `DEV_REMOTE_CONTROL_SKIP_PERMISSIONS=1` overrides both; for restored sessions, see the
 [restoration rules above](#restoring-remote-control-sessions-after-a-restart). In a mode
 that requires approvals, an unattended session **waits for you to approve** each tool use
 that needs approval; approve from claude.ai or
