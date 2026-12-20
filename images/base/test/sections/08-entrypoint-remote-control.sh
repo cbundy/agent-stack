@@ -356,7 +356,7 @@ check "server mode ignores resume, both prompts and the name format, logging eac
   for _ in \$(seq 15); do docker exec '$c' test -s /tmp/claude-starts && break; sleep 1; done
   docker exec '$c' cat /tmp/claude-starts
   docker logs '$c' 2>&1 | grep 'ignored in server mode'
-  [ \"\$(docker exec '$c' cat /tmp/claude-starts)\" = '/tmp remote-control --name rc-test --spawn same-dir' ] &&
+  [ \"\$(docker exec '$c' cat /tmp/claude-starts)\" = '/tmp remote-control --name rc-test --spawn same-dir --permission-mode auto' ] &&
   for v in RESUME PROMPT RESUME_PROMPT NAME_FORMAT; do
     docker logs '$c' 2>&1 | grep -qx \"dev-remote-control: DEV_REMOTE_CONTROL_\$v is ignored in server mode (session mode only)\" || exit 1
   done"
