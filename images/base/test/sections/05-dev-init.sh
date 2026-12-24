@@ -179,6 +179,22 @@ check "dev-init registers the Hindsight MCP server while HINDSIGHT_API_URL is se
   out=$(env -u HINDSIGHT_API_URL dev-init 2>&1)
   echo "$out" | grep -qF "dev-init: removed the Hindsight MCP server from $f" &&
   [ "$(jq -c ".mcpServers.hindsight // null" "$f")" = null ]' --entrypoint ""
+# Its hooks: in Claude's user settings whether or not Hindsight is configured, beside what is there
+# already, once, and still there after dev-init has installed plugins (which writes the same file).
+# Not in an image that runs them from machine-wide settings of its own.
+base_check "dev-init keeps the Hindsight hooks in Claude's user settings, and leaves them to machine-wide settings that have them" in_image '
+  f=$CLAUDE_CONFIG_DIR/settings.json; list=/usr/local/share/dev-system/hindsight-hooks.json
+  echo "{\"model\":\"opus\",\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"mine\"}]}]}}" > "$f"
+  out=$(env -u HINDSIGHT_API_URL dev-init 2>&1); echo "$out" | grep -i hindsight; jq -c . "$f"
+  echo "$out" | grep -qF "dev-init: registered the Hindsight hooks for Claude in $f" &&
+  jq -e --slurpfile l "$list" ".model == \"opus\" and .hooks.Stop[0].hooks[0].command == \"mine\" and .hooks.Stop[1:] == \$l[0].hooks.Stop and
+    .hooks.SessionStart == \$l[0].hooks.SessionStart and .hooks.UserPromptSubmit == \$l[0].hooks.UserPromptSubmit" "$f" >/dev/null || exit 1
+  out=$(dev-init 2>&1)
+  ! echo "$out" | grep -q "Hindsight hooks" || { echo "second run: $out"; exit 1; }
+  sudo -n cp "$list" /etc/claude-code/managed-settings.json
+  out=$(dev-init 2>&1)
+  echo "$out" | grep -qF "dev-init: removed the Hindsight hooks from $f" &&
+  [ "$(jq -c .hooks "$f")" = "{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"mine\"}]}]}" ]' --entrypoint ""
 check "dev-init registers no Hindsight MCP server when Hindsight is not configured" in_image '
   out=$(env -u HINDSIGHT_API_URL dev-init 2>&1)
   ! echo "$out" | grep -q "Hindsight MCP server" && [ "$(jq -c ".mcpServers // null" "$CLAUDE_CONFIG_DIR/.claude.json")" = null ]' --entrypoint ""

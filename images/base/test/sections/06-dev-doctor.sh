@@ -129,13 +129,19 @@ check "dev-doctor runs a doctor.d drop-in: its lines are reported and its FAIL c
   echo "$out" | grep -qF "dev-doctor:        fix: drop-in fix" &&
   [ "$after" -eq "$((${before:-0} + 1))" ]' --entrypoint ""
 
-# Hindsight memory: information only, off without an address or a config file.
-check "dev-doctor: Hindsight off is an INFO line, an address nothing listens on is reported as INFO, and a config file counts" in_image '
+# Hindsight memory: information only, off without an address or a config file. On, it is a failure
+# when Claude does not run the hooks; dev-init puts them there.
+check "dev-doctor: Hindsight off is an INFO line, an address nothing listens on is reported as INFO, a config file counts, and on without its hooks is a FAIL" in_image '
   out=$(env -u HINDSIGHT_API_URL dev-doctor --warn-only 2>&1); echo "$out" | grep -i hindsight
   echo "$out" | grep -q "^dev-doctor: INFO Hindsight memory is off (HINDSIGHT_API_URL is not set and there is no /home/node/.hindsight/coding-agent.json)" || exit 1
+  dev-init >/dev/null 2>&1
   out=$(HINDSIGHT_API_URL=http://127.0.0.1:1 dev-doctor --warn-only 2>&1); echo "$out" | grep -i hindsight
   echo "$out" | grep -q "^dev-doctor: INFO Hindsight memory is on: http://127.0.0.1:1, NOT reachable" || exit 1
   echo "{\"apiUrl\":\"http://127.0.0.1:2\"}" > /tmp/hs.json
   out=$(env -u HINDSIGHT_API_URL HINDSIGHT_CONFIG=/tmp/hs.json dev-doctor --warn-only 2>&1); echo "$out" | grep -i hindsight
   echo "$out" | grep -q "^dev-doctor: INFO Hindsight memory is on: http://127.0.0.1:2, NOT reachable" &&
-  ! echo "$out" | grep -q "FAIL.*Hindsight"' --entrypoint ""
+  ! echo "$out" | grep -q "FAIL.*Hindsight" || exit 1
+  [ ! -f /etc/claude-code/managed-settings.json ] || exit 0
+  rm "$CLAUDE_CONFIG_DIR/settings.json"
+  out=$(HINDSIGHT_API_URL=http://127.0.0.1:1 dev-doctor --warn-only 2>&1); echo "$out" | grep -i hindsight
+  echo "$out" | grep -qF "dev-doctor: FAIL Hindsight memory is on, but its Claude hooks are not in $CLAUDE_CONFIG_DIR/settings.json"' --entrypoint ""
