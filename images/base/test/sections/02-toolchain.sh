@@ -30,18 +30,21 @@ base_check "dev-init and dev-doctor run to the end and never name the factory" i
   doc=$(dev-doctor --warn-only 2>&1); echo "$doc"
   ! printf "%s\n%s\n" "$out" "$doc" | grep -iE "fabriek|callum-flow|factory|heartbeat|treehouse|trusted author|not found|No such file" || exit 1
   echo "$doc" | grep -q "^dev-doctor: OK   uv is on PATH"' --entrypoint ""
-# Hindsight memory: the client is baked in at the Dockerfile's pin, Claude's
-# machine-wide settings run its three hooks, and with no server address configured they do nothing.
+# Hindsight memory: the client is baked in at the Dockerfile's pin with the list of its three
+# hooks, and with no server address configured they do nothing. The base has no machine-wide
+# settings for Claude: with them Claude Code keeps a person's plugins out of some hooks.
 hindsight_pin=$(sed -n 's/^ARG HINDSIGHT_AGENTS_VERSION=//p' "$(dirname "${BASH_SOURCE[0]}")/../../Dockerfile")
-check "the Hindsight client is installed at the Dockerfile's pin ($hindsight_pin), owned by node, and Claude's machine-wide settings name three hooks that exist" in_image "
+check "the Hindsight client is installed at the Dockerfile's pin ($hindsight_pin), owned by node, and the list of its Claude hooks names three that exist" in_image "
   [ -n '$hindsight_pin' ] &&
   [ \"\$(jq -r .version /opt/hindsight/coding-agents/package.json)\" = '$hindsight_pin' ] &&
   [ \"\$(stat -c %U /opt/hindsight/coding-agents)\" = node ] && [ ! -L /opt/hindsight/coding-agents ] &&
   [ -f /opt/hindsight/coding-agents/dist/mcp-server.js ] && [ -r /usr/local/share/dev-system/hindsight.sh ] &&
-  f=/etc/claude-code/managed-settings.json && [ \"\$(stat -c %a \$f)\" = 644 ] &&
+  f=/usr/local/share/dev-system/hindsight-hooks.json && [ \"\$(stat -c %a \$f)\" = 644 ] &&
   [ \"\$(jq -c '.hooks | keys' \$f)\" = '[\"SessionStart\",\"Stop\",\"UserPromptSubmit\"]' ] &&
   jq -r '.hooks[][].hooks[].command' \$f | sed 's/^node \"\\(.*\\)\"\$/\\1/' | while read -r p; do [ -f \"\$p\" ] || { echo \"missing \$p\"; exit 1; }; done &&
   [ \"\$HINDSIGHT_AUTO_INJECT\" = pages ] && [ -z \"\${HINDSIGHT_API_URL:-}\" ]" --entrypoint ""
+base_check "Claude has no machine-wide settings" in_image '
+  [ -d /etc/claude-code ] && [ -z "$(ls -A /etc/claude-code)" ]' --entrypoint ""
 check "with Hindsight not configured its three hooks exit 0 and print nothing" in_image '
   d=$(mktemp -d) && git init -q "$d" && cd "$d" || exit 1
   for h in claude-sessionstart-hook claude-hook claude-stop-hook; do

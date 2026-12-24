@@ -560,7 +560,9 @@ container never fails to start because of it.
    which can use the login: it restores what a scheduled restart saved and logs the last
    request; with nothing saved it does nothing.
 2. Records Claude's `installMethod: native` in `.claude.json` if missing (`claude doctor`
-   warns without it, because the config directory starts empty).
+   warns without it, because the config directory starts empty). Then it brings the Hindsight MCP
+   server there and the Hindsight hooks in `settings.json` up to date (see
+   [Hindsight memory](#hindsight-memory)).
 3. Seeds `$CODEX_HOME/config.toml` with a top-level `sandbox_mode = "danger-full-access"`
    only if no top-level `sandbox_mode` is set. codex's bwrap sandbox cannot run inside
    these containers (cbundy/dev-system#19).
@@ -1692,17 +1694,26 @@ It is off until the runtime configures it. The image holds no server address.
 
 What the image wires, so nothing has to be installed per repo:
 
-- The three hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) in Claude Code's machine-wide
-  settings, `/etc/claude-code/managed-settings.json`. They are there and not in a repo's
-  `.claude/settings.json` because a Remote Control session runs in a worktree of its own, on a branch
-  that may not have that file. An image built on this one that needs machine-wide settings of its
-  own replaces the file and keeps the hooks in its copy.
+- The three hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) in Claude's user settings,
+  `$CLAUDE_CONFIG_DIR/settings.json`. `dev-init` puts the image's list of them
+  (`/usr/local/share/dev-system/hindsight-hooks.json`) there on every start, configured or not, and
+  keeps every other setting and hook. They are there and not in a repo's `.claude/settings.json`
+  because a Remote Control session runs in a worktree of its own, on a branch that may not have that
+  file. A session started without the user settings (`--setting-sources project`) runs without them.
 - The MCP server behind the `hindsight_*` tools: while Hindsight is configured, `dev-init` registers
   it for the user in `$CLAUDE_CONFIG_DIR/.claude.json` (what `claude mcp add --scope user` writes),
   and takes it out again when it is not. A server registered under the name `hindsight` by hand, or
   by a repo's own `.mcp.json`, is left alone.
 - `HINDSIGHT_AUTO_INJECT=pages`: a session's first prompt gets the repo's memory pages, not a
   server-side reflect call (the client's default). A config file's `autoInject` wins.
+
+The image has no machine-wide settings for Claude Code (`/etc/claude-code/managed-settings.json`),
+where these hooks were up to 1.1.0. That file makes Claude Code treat the machine as one an
+organization manages. It then puts a built-in plugin, `cc-plugin-sec-default`, in front of the plugins
+a person installed and skips some of their hooks, `SubagentStart` and `SubagentStop` among them; the
+only sign is a `bypassed by cc-plugin-sec-default` line in the debug log. An image built on this one
+can still have such a file, for settings that only work there, and then that applies. If the file runs
+the Hindsight hooks too, `dev-init` leaves them out of the user settings, so none runs twice.
 
 Only Claude Code is wired; codex is not. The client's own README (in the image at
 `/opt/hindsight/coding-agents/README.md`) has every setting and its `HINDSIGHT_*` variable.

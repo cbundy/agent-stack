@@ -4,9 +4,9 @@
 # subshell with its own environment. SC2317 and SC2329: log is called by the sourced library.
 #
 # Plain-shell test for hindsight.sh (cbundy/dev-system#1394): when Hindsight counts as configured,
-# which server address is reported, and the MCP server entry dev-init keeps in Claude's
-# .claude.json (added while configured, removed when not, a user's own server of the same name
-# never touched). Also the shape of Claude's machine-wide settings file. No container, no network.
+# which server address is reported, the MCP server entry dev-init keeps in Claude's .claude.json
+# (added while configured, removed when not, a user's own server of the same name never touched)
+# and the hooks it keeps in Claude's user settings. No container, no network.
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -eu
 
@@ -81,16 +81,76 @@ echo 'not json' > "$cfg"
 (export HINDSIGHT_API_URL=http://h.example; hindsight_seed_mcp "$cfg") || fail "2: bad JSON must not fail"
 [ "$(cat "$cfg")" = 'not json' ] || fail "2: bad JSON was rewritten"
 
-# 3. Claude's machine-wide settings: valid JSON, exactly the three hook events, each one command
-#    that runs a file of the client under its fixed path; and dev-init calls the seed after it
-#    seeds .claude.json.
-ms="$BASE/claude-managed-settings.json"
-[ "$(jq -c '.hooks | keys' "$ms")" = '["SessionStart","Stop","UserPromptSubmit"]' ] || fail "3: hook events: $(jq -c '.hooks | keys' "$ms")"
-[ "$(jq -r '[.hooks[][].hooks[].command] | length' "$ms")" = 3 ] || fail "3: one command per event"
+# 3. The image's list of hooks: valid JSON, exactly the three hook events, each one command that runs
+#    a file of the client under its fixed path; and dev-init calls the seeds after it seeds .claude.json.
+list="$BASE/hindsight-hooks.json"
+[ "$(jq -c '.hooks | keys' "$list")" = '["SessionStart","Stop","UserPromptSubmit"]' ] || fail "3: hook events: $(jq -c '.hooks | keys' "$list")"
+[ "$(jq -r '[.hooks[][].hooks[].command] | length' "$list")" = 3 ] || fail "3: one command per event"
 while IFS= read -r cmd; do
   case "$cmd" in 'node "/opt/hindsight/coding-agents/dist/claude-'*'.js"') ;; *) fail "3: unexpected hook command: $cmd" ;; esac
-done < <(jq -r '.hooks[][].hooks[].command' "$ms")
-order=$(grep -nE '^(seed_claude_config|seed_hindsight_mcp)$' "$BASE/dev-init" | cut -d: -f2 | tr '\n' ' ')
-[ "$order" = "seed_claude_config seed_hindsight_mcp " ] || fail "3: dev-init order: $order"
+done < <(jq -r '.hooks[][].hooks[].command' "$list")
+order=$(grep -nE '^(seed_claude_config|seed_hindsight_mcp|seed_hindsight_hooks)$' "$BASE/dev-init" | cut -d: -f2 | tr '\n' ' ')
+[ "$order" = "seed_claude_config seed_hindsight_mcp seed_hindsight_hooks " ] || fail "3: dev-init order: $order"
+
+# 4. The hooks in Claude's user settings. The list names this test's client.
+HINDSIGHT_HOOKS_FILE="$tmp/hooks.json"
+CLAUDE_MANAGED_SETTINGS="$tmp/managed.json"
+sed "s|/opt/hindsight/coding-agents|$HINDSIGHT_CLIENT_DIR|" "$list" > "$HINDSIGHT_HOOKS_FILE"
+: > "$HINDSIGHT_CLIENT_DIR/dist/claude-hook.js"
+st="$tmp/settings.json"
+hooks=$(jq -c .hooks "$HINDSIGHT_HOOKS_FILE")
+# No settings file: made with the hooks, mode 0600, also while the client is not configured.
+! hindsight_configured || fail "4: the test must run with the client not configured"
+! hindsight_hooks_ready "$st" || fail "4: ready with no settings file"
+out=$(hindsight_seed_hooks "$st")
+[ "$(jq -c . "$st")" = "{\"hooks\":$hooks}" ] && [ "$(stat -c %a "$st")" = 600 ] || fail "4: new file: $(cat "$st")"
+[ "$out" = "log: registered the Hindsight hooks for Claude in $st" ] || fail "4: log: $out"
+hindsight_hooks_ready "$st" || fail "4: not ready after the seed"
+# A second run changes nothing and says nothing, also when the user has added a hook since.
+same() { # same <what>: the seed leaves $st as it is, without a word
+  local ino text
+  ino=$(stat -c %i "$st"); text=$(cat "$st")
+  out=$(hindsight_seed_hooks "$st")
+  [ -z "$out" ] && [ "$(stat -c %i "$st")" = "$ino" ] && [ "$(cat "$st")" = "$text" ] || fail "4: $1: $out $(cat "$st")"
+}
+same "second run"
+jq '.hooks.Stop += [{hooks: [{type: "command", command: "mine"}]}]' "$st" > "$st.n" && mv "$st.n" "$st"
+same "a hook of the user's after ours"
+# Settings and hooks of the user's own are kept, in the same event and the same group too, and an
+# older entry of the client's is replaced.
+jq -n --arg c "node \"$HINDSIGHT_CLIENT_DIR/dist/claude-old-hook.js\"" '{model: "opus", hooks: {
+  Stop: [{hooks: [{type: "command", command: "mine"}, {type: "command", command: $c}]}],
+  PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "guard"}]}, {hooks: [{type: "command", command: $c}]}],
+  SubagentStop: [{hooks: [{type: "command", command: $c}]}]}}' > "$st"
+! hindsight_hooks_ready "$st" || fail "4: ready with an older entry"
+hindsight_seed_hooks "$st" > /dev/null
+want=$(jq -cn --argjson h "$hooks" '{model: "opus", hooks: {
+  Stop: ([{hooks: [{type: "command", command: "mine"}]}] + $h.Stop),
+  PreToolUse: [{matcher: "Bash", hooks: [{type: "command", command: "guard"}]}],
+  SessionStart: $h.SessionStart, UserPromptSubmit: $h.UserPromptSubmit}}')
+[ "$(jq -cS . "$st")" = "$(printf '%s' "$want" | jq -cS .)" ] || fail "4: merged: $(jq -c . "$st")"
+same "second run after a merge"
+# Machine-wide settings that run the client's hooks (an image built on this one): ours come out, so
+# none runs twice. Ones without them change nothing.
+echo '{"worktree":{"baseRef":"head"}}' > "$CLAUDE_MANAGED_SETTINGS"
+same "machine-wide settings without the hooks"
+jq '.worktree = {baseRef: "head"}' "$HINDSIGHT_HOOKS_FILE" > "$CLAUDE_MANAGED_SETTINGS"
+out=$(hindsight_seed_hooks "$st")
+[ "$(jq -c . "$st")" = '{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}],"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"guard"}]}]}}' ] || fail "4: taken out: $(cat "$st")"
+[ "$out" = "log: removed the Hindsight hooks from $st" ] || fail "4: removal log: $out"
+hindsight_hooks_ready "$st" || fail "4: hooks in the machine-wide settings must count"
+same "second run with them in the machine-wide settings"
+rm "$st"
+hindsight_seed_hooks "$st"
+[ ! -e "$st" ] || fail "4: a settings file was made for nothing"
+rm "$CLAUDE_MANAGED_SETTINGS"
+# No client in the image: nothing is made. Settings that do not parse are left alone, with a warning.
+(HINDSIGHT_CLIENT_DIR="$tmp/none"; hindsight_seed_hooks "$st")
+[ ! -e "$st" ] || fail "4: hooks for a client that is not there"
+echo 'not json' > "$st"
+out=$(hindsight_seed_hooks "$st")
+[ "$(cat "$st")" = 'not json' ] || fail "4: bad JSON was rewritten"
+case "$out" in "log: WARNING: could not read the hooks in $st"*) ;; *) fail "4: bad JSON log: $out" ;; esac
+[ -z "$(find "$tmp" -name 'settings.json.*')" ] || fail "4: a temporary file was left behind"
 
 echo "hindsight.test.sh: all checks passed"
